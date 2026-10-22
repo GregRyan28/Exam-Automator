@@ -1,164 +1,362 @@
 """
-Exam Automator v4
-=================
-Generates from an Excel data file + exam-board PDF timetables:
+Exam Automator  —  Birkdale School
+===================================
+Generates from a single Excel file + optional exam-board timetable PDFs:
+  01  Candidate Cards         (4-up landscape, photo box, AA highlighted)
+  02  General Timetable       (active exams only, grouped by date)
+  03  Individual Timetables   (one page per candidate, their papers only)
+  04  Rooming List            (per exam-session, grouped by room)
+  05  Signing Sheets          (per room per session, signature column)
 
-  01_Candidate_Cards.pdf        – 4-up landscape, name header, photo box, AA highlighted
-  02_General_Timetable.pdf      – All exams sat in school, date-ordered, grouped by board
-  03_Individual_Timetables.pdf  – One page per candidate, date-ordered, room shown
-  04_Rooming_List.pdf           – Per-exam, grouped by room, AA shown, summary box
-  05_Signing_Sheets.pdf         – Per-exam per room, seat/entry/name/AA/signature columns
+Requirements (pip install):
+    customtkinter  pdfplumber  reportlab  openpyxl  pandas
 
-KEY FIXES vs v3:
-  - Candidate subjects are in Subjects + Unnamed: 5/6/7 columns → read ALL
-  - Board sheet uses MATH/PSYC/ALEVEL; candidates use MATHS/PSYCH/A-Level → normalise both ways
-  - Subjects NOT in board sheet (HIST, ECON, LATIN, PE, PSYCH …) → accept from any board
-  - "Reader"/"Scribe" that leaked into subject columns → filtered out
-  - Cards now fill the page properly (full landscape, 2×2 grid, big name header)
-  - Rooming/signing sheets now correctly key on (str(exam_code), entry_number)
-  - Individual timetable room lookup fixed
+Excel workbook sheets required:
+  Candidate_List  – Entry_Number, First_Name, Last_Name, Level,
+                    Subject1 … SubjectN  (extra subject columns OK)
+  Concessions     – Entry_Number, Extra_25, Extra_50, Reader, Scribe,
+                    Laptop, Separate_Room, Other_Notes
+  Rooms           – Room_Name, Capacity, Is_Special (TRUE/FALSE),
+                    Reader, Scribe, Laptop, Separate_Room
+  Exam_Boards     – Level (GCSE / A-Level), Subject (abbrev), Board
+
+Board PDFs: tag each as GCSE or A-Level in the GUI.  The script parses
+them for exam codes, subject, date, time, and duration.
+
+Supported boards:
+  AQA   – A-Level timetable PDFs (text-line parser)
+  OCR   – GCSE / Cambridge Nationals (table parser)
+  Generic fallback for Edexcel, WJEC, etc.
 """
 
+# ─── stdlib ───────────────────────────────────────────────────────────────────
+import os
+import re
+import traceback
+from collections import defaultdict
+from datetime import datetime, timedelta
+
+# ─── third-party ──────────────────────────────────────────────────────────────
 import customtkinter as ctk
+from tkinter import filedialog, messagebox
+
 import pandas as pd
 import pdfplumber
-import re
-import os
-from datetime import datetime
-from tkinter import filedialog, messagebox
-from collections import defaultdict
 
-from reportlab.lib.pagesizes import A4, landscape
 from reportlab.lib import colors
+from reportlab.lib.pagesizes import A4, landscape
+from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.units import mm
-from reportlab.platypus import (SimpleDocTemplate, Table, TableStyle,
-                                Paragraph, Spacer, PageBreak, HRFlowable)
-from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
-from reportlab.lib.enums import TA_LEFT, TA_CENTER
+from reportlab.platypus import (
+    SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer, PageBreak,
+)
+from reportlab.pdfgen import canvas as rl_canvas
 
-ctk.set_appearance_mode("dark")
-ctk.set_default_color_theme("blue")
 
-# ─────────────────────────────────────────────────────────────────────────────
-# COLOURS
-# ─────────────────────────────────────────────────────────────────────────────
-NAVY  = colors.HexColor("#0d2b55")
-GOLD  = colors.HexColor("#c8a951")
-LGREY = colors.HexColor("#f2f4f7")
-MGREY = colors.HexColor("#c0c5ce")
+# ═══════════════════════════════════════════════════════════════════════════════
+# CONSTANTS
+# ═══════════════════════════════════════════════════════════════════════════════
+
+NAVY  = colors.HexColor("#1a2e5a")
 WHITE = colors.white
-RED   = colors.HexColor("#b03030")
+LGREY = colors.HexColor("#f4f4f7")
+MGREY = colors.HexColor("#b0b0b0")
 AMBER = colors.HexColor("#fff3cd")
+GOLD  = colors.HexColor("#d4a017")
+RED   = colors.HexColor("#c0392b")
+BLUE  = colors.HexColor("#2c6fad")
 
-# ─────────────────────────────────────────────────────────────────────────────
-# SUBJECT NORMALISATION
-# Maps whatever appears in PDFs / board sheet → the tokens used in Candidate_List
-# ─────────────────────────────────────────────────────────────────────────────
-_SUB_MAP = {
-    # long-form → short
-    "MATHEMATICS":            "MATHS",
-    "MATH":                   "MATHS",
-    "ENGLISH LANGUAGE":       "ENG",
-    "ENGLISH LITERATURE":     "ENG",
-    "ENGLISH":                "ENG",
-    "PHYSICS":                "PHYS",
-    "CHEMISTRY":              "CHEM",
-    "BIOLOGY":                "BIOL",
-    "GEOGRAPHY":              "GEOG",
-    "HISTORY":                "HIST",
-    "COMPUTER SCIENCE":       "COMP",
-    "COMPUTING":              "COMP",
-    "PSYCHOLOGY":             "PSYCH",
-    "PSYC":                   "PSYCH",   # board sheet abbreviation
-    "ECONOMICS":              "ECON",
-    "ECON":                   "ECON",
-    "LATIN":                  "LATIN",
-    "CHINESE":                "CHIN",
-    "FRENCH":                 "FREN",
-    "GERMAN":                 "GERM",
-    "SPANISH":                "SPAN",
-    "DESIGN AND TECHNOLOGY":  "DT",
-    "DESIGN & TECHNOLOGY":    "DT",
-    "CLASSICAL CIVILISATION": "CLASSCIV",
-    "COMBINED SCIENCE":       "COMBSCI",
-    "PHYSICAL EDUCATION":     "PE",
-    "FURTHER MATHEMATICS":    "FURM",
-    "FURTHER MATH":           "FURM",
-    "FURM":                   "FURM",
-    # things that sometimes bleed into subject columns from spreadsheet notes
-    "READER":                 "",
-    "SCRIBE":                 "",
-    "EXTRA TIME":             "",
-    "EXTRA":                  "",
+# Subject name variants → canonical abbreviation
+_SUBJ_NORM = {
+    "MATHEMATICS": "MATHS", "MATH": "MATHS", "MATHS": "MATHS",
+    "FURTHER MATHEMATICS": "FM", "FURTHER MATHS": "FM", "FM": "FM",
+    "ENGLISH LANGUAGE": "ENG", "ENGLISH LITERATURE": "ENG", "ENGLISH": "ENG",
+    "ENG": "ENG", "ENGLIT": "ENG", "ENGLAN": "ENG",
+    "PHYSICS": "PHYS", "PHYS": "PHYS",
+    "CHEMISTRY": "CHEM", "CHEM": "CHEM",
+    "BIOLOGY": "BIOL", "BIOL": "BIOL",
+    "HISTORY": "HIST", "HIST": "HIST",
+    "GEOGRAPHY": "GEOG", "GEOG": "GEOG",
+    "COMPUTER SCIENCE": "COMP", "COMPUTING": "COMP", "COMP": "COMP",
+    "PSYCHOLOGY": "PSYCH", "PSYCH": "PSYCH", "PSYC": "PSYCH",
+    "ECONOMICS": "ECON", "ECON": "ECON",
+    "PHYSICAL EDUCATION": "PE", "PE": "PE",
+    "LATIN": "LATIN",
+    "FRENCH": "FREN", "FREN": "FREN",
+    "GERMAN": "GERM", "GERM": "GERM",
+    "SPANISH": "SPAN", "SPAN": "SPAN",
+    "CHINESE": "CHIN", "CHIN": "CHIN",
+    "DESIGN AND TECHNOLOGY": "DT", "DESIGN & TECHNOLOGY": "DT", "DT": "DT",
+    "ART": "ART",
+    "MUSIC": "MUSIC",
+    "DRAMA": "DRAMA",
+    "RELIGIOUS STUDIES": "RS", "RS": "RS",
+    "BUSINESS STUDIES": "BUS", "BUSINESS": "BUS", "BUS": "BUS",
+    "SOCIOLOGY": "SOCIO", "SOCIO": "SOCIO",
+    "MEDIA STUDIES": "MEDIA", "MEDIA": "MEDIA",
+    "CLASSICAL CIVILISATION": "CLASSCIV", "CLASSCIV": "CLASSCIV",
+    "COMBINED SCIENCE": "COMBSCI", "COMBSCI": "COMBSCI",
+    "STATISTICS": "STATS", "STATS": "STATS",
+    "ANCIENT HISTORY": "ANCH", "ANCH": "ANCH",
+    "CLASSICAL GREEK": "GREEK", "GREEK": "GREEK",
+    "FOOD PREPARATION AND NUTRITION": "FOOD", "FOOD": "FOOD",
+    "CITIZENSHIP STUDIES": "CITZ", "CITZ": "CITZ",
 }
 
-# Anything whose normalised value starts with one of these is NOT a subject
-_NOT_SUBJECT = {"READER", "SCRIBE", "EXTRA", "TIME", "LAPTOP", "SEPARATE"}
+_SUBJ_LABEL = {
+    "MATHS": "Mathematics",       "FM": "Further Mathematics",
+    "ENG": "English",             "PHYS": "Physics",
+    "CHEM": "Chemistry",          "BIOL": "Biology",
+    "HIST": "History",            "GEOG": "Geography",
+    "COMP": "Computer Science",   "PSYCH": "Psychology",
+    "ECON": "Economics",          "PE": "Physical Education",
+    "LATIN": "Latin",             "FREN": "French",
+    "GERM": "German",             "SPAN": "Spanish",
+    "CHIN": "Chinese",            "DT": "Design & Technology",
+    "ART": "Art",                 "MUSIC": "Music",
+    "DRAMA": "Drama",             "RS": "Religious Studies",
+    "BUS": "Business Studies",    "SOCIO": "Sociology",
+    "MEDIA": "Media Studies",     "CLASSCIV": "Classical Civilisation",
+    "COMBSCI": "Combined Science","STATS": "Statistics",
+    "ANCH": "Ancient History",    "GREEK": "Classical Greek",
+    "FOOD": "Food Prep & Nutrition","CITZ": "Citizenship Studies",
+}
 
-_BOARD_MAP = {
+_BOARD_NORM = {
     "AQA": "AQA",
-    "EDEXCEL": "EDEXCEL",
-    "PEARSON EDEXCEL": "EDEXCEL",
-    "PEARSON": "EDEXCEL",
-    "OCR": "OCR",
-    "WJEC": "WJEC",
-    "EDUQAS": "WJEC",
-    "CCEA": "CCEA",
-    "CAMBRIDGE": "CAIE",
-    "CAIE": "CAIE",
+    "WJEC": "WJEC", "EDUQAS": "WJEC",
+    "EDEXCEL": "EDEXCEL", "PEARSON": "EDEXCEL",
+    "OCR": "OCR", "OXFORD CAMBRIDGE": "OCR",
+}
+
+_NOT_SUBJECT = {
+    "READER", "SCRIBE", "LAPTOP", "EXTRA", "SEPARATE", "ROOM", "TIME",
+    "25%", "50%", "ACCESS", "ARRANGEMENT", "ARRANGEMENTS", "NONE", "N/A", "NA", "",
+    "EXTRA TIME", "EXTRA 25", "EXTRA 50", "EXTRA25", "EXTRA50",
+    "25% EXTRA TIME", "50% EXTRA TIME",
 }
 
 
-def _norm_sub(raw):
-    """Normalise a subject string to the candidate-list token (MATHS, ENG, …)."""
-    if not raw:
-        return ""
-    s = str(raw).strip().upper()
-    # Strip paper/component suffixes
-    s = re.sub(r"\s*(PAPER|UNIT|COMPONENT|FOUNDATION|HIGHER|TIER|GCSE|A.LEVEL)\s*\d*.*$",
-               "", s, flags=re.IGNORECASE).strip()
-    result = _SUB_MAP.get(s, s)
-    if not result:
-        return ""
-    # Reject if it looks like an AA note
-    for bad in _NOT_SUBJECT:
-        if result.upper().startswith(bad):
-            return ""
-    return result
+# ═══════════════════════════════════════════════════════════════════════════════
+# UTILITIES
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def clean(v) -> str:
+    return str(v).strip() if (v is not None and pd.notna(v)) else ""
 
 
-def _norm_level(raw):
-    """Return 'GCSE' or 'ALEVEL' from whatever the spreadsheet says."""
-    s = str(raw).strip().upper().replace("-", "").replace(" ", "")
+def norm_subj(raw: str) -> str:
+    s = clean(raw).upper().strip()
+    return _SUBJ_NORM.get(s, s)
+
+
+def norm_level(raw: str) -> str:
+    s = clean(raw).upper().replace("-", "").replace(" ", "")
     if "GCSE" in s:
         return "GCSE"
-    if "ALEVEL" in s or "LEVEL" in s:
+    if "ALEVEL" in s or "ASLEVEL" in s or re.match(r"^A(L|LV|LVL)?$", s):
         return "ALEVEL"
     return s
 
 
-def _norm_board(raw):
-    s = str(raw).strip().upper()
-    return _BOARD_MAP.get(s, s)
+def norm_board(raw: str) -> str:
+    s = clean(raw).upper()
+    for k, v in _BOARD_NORM.items():
+        if k in s:
+            return v
+    return s
 
 
-def _clean(val):
-    if val is None:
-        return ""
-    if isinstance(val, float) and pd.isna(val):
-        return ""
-    return str(val).strip()
+def is_x(v) -> bool:
+    return str(v).strip().upper() in {"X", "Y", "YES", "TRUE", "1"}
 
 
-def _parse_date(raw):
-    s = _clean(raw)
-    for fmt in ("%d/%m/%Y", "%d-%m-%Y", "%Y-%m-%d", "%d %B %Y",
-                "%d %b %Y", "%A %d %B %Y", "%A %d/%m/%Y"):
-        try:
-            return datetime.strptime(s, fmt).date()
-        except ValueError:
-            pass
-    m = re.search(r"(\d{1,2})[/\-\.](\d{1,2})[/\-\.](\d{4})", s)
+def safe_date(d):
+    if d is None:
+        return None
+    try:
+        if pd.isna(d):
+            return None
+    except (TypeError, ValueError):
+        pass
+    return d
+
+
+def fmt_date(d) -> str:
+    d = safe_date(d)
+    if d is None:
+        return "—"
+    try:
+        return d.strftime("%A %d %B %Y")
+    except Exception:
+        return str(d)
+
+
+def fmt_date_short(d) -> str:
+    d = safe_date(d)
+    if d is None:
+        return "—"
+    try:
+        return d.strftime("%d/%m/%Y")
+    except Exception:
+        return str(d)
+
+
+def fmt_dur(mins) -> str:
+    try:
+        m = int(mins)
+        return f"{m // 60}h {m % 60:02d}m"
+    except (TypeError, ValueError):
+        return "—"
+
+
+def sort_key(d):
+    d = safe_date(d)
+    if d is None:
+        return datetime(2099, 12, 31).date()
+    if isinstance(d, datetime):
+        return d.date()
+    return d
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# DATA LOADING  (Excel)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def load_excel(path: str) -> dict:
+    xl = pd.read_excel(path, sheet_name=None, dtype=str)
+    return {k.strip(): v for k, v in xl.items()}
+
+
+def build_candidates(sheets: dict) -> pd.DataFrame:
+    cand_df = sheets.get("Candidate_List", pd.DataFrame())
+    conc_df = sheets.get("Concessions",    pd.DataFrame())
+    if cand_df.empty:
+        raise ValueError("Candidate_List sheet is empty or missing.")
+
+    meta = {"entry_number", "first_name", "last_name", "level",
+            "form", "tutor", "class", "year", "group"}
+    subject_cols = [c for c in cand_df.columns if c.strip().lower() not in meta]
+
+    # Concessions lookup keyed by Entry_Number
+    con_by_entry: dict[str, dict] = {}
+    if not conc_df.empty:
+        for _, row in conc_df.iterrows():
+            entry = clean(row.get("Entry_Number", ""))
+            if entry:
+                con_by_entry[entry] = row.to_dict()
+
+    rows = []
+    for _, row in cand_df.iterrows():
+        entry = clean(row.get("Entry_Number", ""))
+        if not entry:
+            continue
+
+        first      = clean(row.get("First_Name", ""))
+        last       = clean(row.get("Last_Name",  ""))
+        level      = clean(row.get("Level",       ""))
+        level_norm = norm_level(level)
+
+        subjects = []
+        for col in subject_cols:
+            raw = clean(row.get(col, ""))
+            if not raw or raw.upper() in _NOT_SUBJECT:
+                continue
+            n = norm_subj(raw)
+            if n and n not in subjects:
+                subjects.append(n)
+
+        con = con_by_entry.get(entry, {})
+        aa = {
+            "extra_50": is_x(con.get("Extra_50",      "")),
+            "extra_25": is_x(con.get("Extra_25",      "")),
+            "reader":   is_x(con.get("Reader",         "")),
+            "scribe":   is_x(con.get("Scribe",         "")),
+            "laptop":   is_x(con.get("Laptop",         "")),
+            "sep_room": is_x(con.get("Separate_Room",  "")),
+            "other":    clean(con.get("Other_Notes",   "")),
+        }
+        aa_parts = []
+        if aa["extra_50"]:   aa_parts.append("50% Extra Time")
+        elif aa["extra_25"]: aa_parts.append("25% Extra Time")
+        if aa["reader"]:     aa_parts.append("Reader")
+        if aa["scribe"]:     aa_parts.append("Scribe")
+        if aa["laptop"]:     aa_parts.append("Laptop")
+        if aa["sep_room"]:   aa_parts.append("Separate Room")
+        if aa["other"]:      aa_parts.append(aa["other"])
+        aa_summary = ", ".join(aa_parts) if aa_parts else "None"
+
+        display_entry = f"0{entry}" if level_norm == "GCSE" else entry
+
+        rows.append({
+            "Entry_Number":    entry,
+            "First_Name":      first,
+            "Last_Name":       last,
+            "Level":           level,
+            "Level_Norm":      level_norm,
+            "Display_Entry":   display_entry,
+            "Subjects":        subjects,
+            "Subjects_Display": ", ".join(subjects),
+            "AA":              aa,
+            "AA_Summary":      aa_summary,
+            "Needs_Sep":       aa["reader"] or aa["scribe"] or aa["sep_room"],
+        })
+
+    return pd.DataFrame(rows)
+
+
+def build_board_map(sheets: dict) -> dict:
+    """Return {level_norm: {subject_norm: board_norm}}."""
+    eb = sheets.get("Exam_Boards", pd.DataFrame())
+    bmap: dict[str, dict] = {}
+    if eb.empty:
+        return bmap
+    for _, row in eb.iterrows():
+        lv  = norm_level(clean(row.get("Level", "")))
+        sub = norm_subj(clean(row.get("Subject", "")))
+        brd = norm_board(clean(row.get("Board", "") or row.get("Exam_Board", "")))
+        if lv and sub and brd:
+            bmap.setdefault(lv, {})[sub] = brd
+    return bmap
+
+
+def load_rooms(sheets: dict) -> pd.DataFrame:
+    df = sheets.get("Rooms", pd.DataFrame())
+    if df.empty:
+        return df
+    df = df.copy()
+    df["Room_Name"]  = df["Room_Name"].apply(clean)
+    df["Capacity"]   = pd.to_numeric(df["Capacity"], errors="coerce").fillna(30).astype(int)
+    df["Is_Special"] = df["Is_Special"].apply(is_x)
+    df["Has_Reader"] = df.get("Reader",        pd.Series(dtype=str)).apply(is_x)
+    df["Has_Scribe"] = df.get("Scribe",         pd.Series(dtype=str)).apply(is_x)
+    df["Has_Laptop"] = df.get("Laptop",         pd.Series(dtype=str)).apply(is_x)
+    df["Has_Sep"]    = df.get("Separate_Room",  pd.Series(dtype=str)).apply(is_x)
+    return df
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# PDF PARSER — shared helpers
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def _find_date(text: str):
+    """Extract a date object from any text string, or return None."""
+    m = re.search(
+        r"(\d{1,2})\s+"
+        r"(January|February|March|April|May|June|July|August|"
+        r"September|October|November|December|"
+        r"Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Oct|Nov|Dec)"
+        r"\s+(\d{4})",
+        text, re.IGNORECASE)
+    if m:
+        for fmt in ("%d %B %Y", "%d %b %Y"):
+            try:
+                return datetime.strptime(
+                    f"{m.group(1)} {m.group(2).capitalize()} {m.group(3)}", fmt
+                ).date()
+            except ValueError:
+                pass
+    m = re.search(r"\b(\d{2})/(\d{2})/(\d{4})\b", text)
     if m:
         try:
             return datetime(int(m.group(3)), int(m.group(2)), int(m.group(1))).date()
@@ -167,1101 +365,1324 @@ def _parse_date(raw):
     return None
 
 
-def _is_x(val):
-    return _clean(val).upper() == "X"
+def _find_duration(text: str) -> int:
+    """Return duration in minutes, or 0."""
+    m = re.search(
+        r"(\d+)\s*h(?:r|our|rs|ours)?\s*(?:(\d+)\s*m(?:in)?)?",
+        text, re.IGNORECASE)
+    if m:
+        return int(m.group(1)) * 60 + (int(m.group(2)) if m.group(2) else 0)
+    m = re.search(r"(\d+)\s*(?:min|mins|minutes)", text, re.IGNORECASE)
+    if m:
+        return int(m.group(1))
+    return 0
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# ACCESS ARRANGEMENTS
-# ─────────────────────────────────────────────────────────────────────────────
-
-def _aa_summary(con):
-    """con is a dict of one concessions row.  Returns human string or 'None'."""
-    parts = []
-    if _is_x(con.get("Extra_50")):
-        parts.append("50% Extra Time")
-    elif _is_x(con.get("Extra_25")):
-        parts.append("25% Extra Time")
-    if _is_x(con.get("Reader")):
-        parts.append("Reader")
-    if _is_x(con.get("Scribe")):
-        parts.append("Scribe")
-    if _is_x(con.get("Laptop")):
-        parts.append("Laptop")
-    if _is_x(con.get("Separate_Room")):
-        parts.append("Separate Room")
-    if _is_x(con.get("Extra_Time_Other")):
-        note = _clean(con.get("Other_Notes"))
-        parts.append(f"Extra Time (other{': ' + note if note else ''})")
-    elif _clean(con.get("Other_Notes")):
-        parts.append(_clean(con.get("Other_Notes")))
-    return ", ".join(parts) if parts else "None"
+def _session_to_time(session: str) -> str:
+    """Convert 'am'/'pm' to a 24-hr start time string."""
+    s = str(session).strip().lower()
+    if s == "am":
+        return "09:00"
+    if s == "pm":
+        return "13:30"
+    return ""
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# ROOM ALLOCATOR
-# ─────────────────────────────────────────────────────────────────────────────
-
-class RoomAllocator:
-    def __init__(self, rooms_df):
-        self.rooms = {}
-        for _, r in rooms_df.iterrows():
-            name = _clean(r["Room_Name"])
-            self.rooms[name] = {
-                "cap":        int(r["Capacity"]) if pd.notna(r.get("Capacity")) else 999,
-                "sep":        _is_x(r.get("Separate_Room")),
-                "has_laptop": _is_x(r.get("Laptop")),
-            }
-        self._used = defaultdict(lambda: defaultdict(int))  # code → room → count
-
-    def _free(self, code, room):
-        info = self.rooms.get(room, {"cap": 0})
-        return info["cap"] - self._used[code][room]
-
-    def _take(self, code, room):
-        self._used[code][room] += 1
-        return room
-
-    def assign(self, code, con):
-        needs_sep    = _is_x(con.get("Reader")) or _is_x(con.get("Scribe")) or _is_x(con.get("Separate_Room"))
-        needs_laptop = _is_x(con.get("Laptop"))
-        extra_time   = _is_x(con.get("Extra_25")) or _is_x(con.get("Extra_50"))
-
-        if needs_sep:
-            # Preferred: small separate rooms
-            for name in ("G21", "G23", "G22"):
-                if name in self.rooms and self._free(code, name) > 0:
-                    return self._take(code, name)
-            # Fallback: anywhere separate
-            for name, info in self.rooms.items():
-                if info["sep"] and self._free(code, name) > 0:
-                    return self._take(code, name)
-
-        if needs_laptop:
-            for name in ("T11",):
-                if name in self.rooms and self._free(code, name) > 0:
-                    return self._take(code, name)
-
-        if extra_time:
-            if "SHXT" in self.rooms and self._free(code, "SHXT") > 0:
-                return self._take(code, "SHXT")
-
-        # Default main hall
-        for name in ("SH", "SHXT"):
-            if name in self.rooms and self._free(code, name) > 0:
-                return self._take(code, name)
-
-        # Overflow: anything left
-        for name in self.rooms:
-            if self._free(code, name) > 0:
-                return self._take(code, name)
-
-        return "OVERFLOW"
+def _find_subject(text: str, code: str) -> tuple[str, str]:
+    """Return (display_name, norm_abbr) from text or code prefix."""
+    t = text.upper()
+    for full, abbr in sorted(_SUBJ_NORM.items(), key=lambda x: -len(x[0])):
+        if full in t:
+            return _SUBJ_LABEL.get(abbr, full.title()), abbr
+    # Guess from code letters (e.g. "7402" → Biology if subject header says Biology)
+    code_up = code.upper()
+    prefix_map = {
+        "BI": "BIOL", "CH": "CHEM", "PH": "PHYS", "EN": "ENG",
+        "HI": "HIST", "GE": "GEOG", "MA": "MATHS", "PS": "PSYCH",
+        "PE": "PE",   "CO": "COMP", "EC": "ECON",  "LA": "LATIN",
+        "FR": "FREN", "GE": "GERM", "SP": "SPAN",  "DT": "DT",
+        "FM": "FM",   "MU": "MUSIC","DR": "DRAMA",  "RS": "RS",
+        "SO": "SOCIO","ME": "MEDIA","CS": "COMP",
+    }
+    for px, abbr in prefix_map.items():
+        if re.match(rf"^\d*{re.escape(px)}", code_up):
+            return _SUBJ_LABEL.get(abbr, abbr), abbr
+    return code, code
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# PDF PARSER
-# ─────────────────────────────────────────────────────────────────────────────
+# ═══════════════════════════════════════════════════════════════════════════════
+# PDF PARSER — AQA  (A-Level text-line parser)
+# ═══════════════════════════════════════════════════════════════════════════════
+#
+# AQA component pages look like this in extracted text:
+#
+#   Accounting A-level 7127
+#   7127/1 Paper 1 Financial Accounting 3h 22 May 2026 am
+#   7127/2 Paper 2 Accounting for analysis ... 3h 01 June 2026 am
+#   Art and Design (Art, craft and design) A-level 7201
+#   7201/X Externally set assignment 10 & 19 15h to Submit by
+#   ...
+#
+# pdfplumber's table extractor only picks up 2 rows per page on these PDFs
+# (the column header row and the first subject header).  All component rows
+# only exist in the page text, so we parse line-by-line.
 
-def parse_board_pdf(pdf_path):
-    """
-    Parse an exam-board timetable PDF.
-    Returns list of dicts: exam_code, subject_raw, subject_norm,
-    date, date_raw, start_time, duration_mins, board_norm, source_pdf.
-    """
-    exams = []
-    # Guess board from filename
-    fn = os.path.basename(pdf_path).upper()
-    board_from_file = next((v for k, v in _BOARD_MAP.items() if k in fn), "")
+_AQA_SUBJ_HEADER = re.compile(
+    r"^(.+?)\s+(A-level|AS|Applied General|Level 3|L3)\s+\d{4}",
+    re.IGNORECASE,
+)
+_AQA_CODE_LINE = re.compile(r"^(\d{4}/[0-9A-Z]{1,3})\s+(.*)")
+_AQA_SKIP_PAGE = re.compile(r"Week view|version control", re.IGNORECASE)
 
-    date_re = re.compile(
-        r"\b(\d{1,2}[/\-.]\d{1,2}[/\-.]\d{4}|\d{1,2}\s+\w+\s+\d{4})\b",
-        re.IGNORECASE)
-    time_re = re.compile(r"\b(\d{1,2}:\d{2})\b")
-    dur_re  = re.compile(r"\b(\d+)\s*(hr|hour|min|minute)", re.IGNORECASE)
-    code_re = re.compile(r"\b([A-Z][A-Z0-9]{3,11})\b")
+
+def _parse_aqa(pdf_path: str, forced_level: str) -> list[dict]:
+    exams: list[dict] = []
+    seen: set[str] = set()
 
     with pdfplumber.open(pdf_path) as pdf:
-        current_board = board_from_file
-        current_date  = None
-
         for page in pdf.pages:
-            tables = page.extract_tables()
-            parsed_any_table = False
+            text = page.extract_text() or ""
+            if _AQA_SKIP_PAGE.search(text):
+                continue
 
-            for table in tables:
-                if not table or len(table) < 2:
+            current_subj      = ""
+            current_subj_norm = ""
+            current_level     = forced_level
+
+            for line in text.split("\n"):
+                line = line.strip()
+                if not line:
                     continue
 
-                # Identify header row
-                hdr = [_clean(c).upper() for c in (table[0] or [])]
-                ci = lambda *keys: next(
-                    (i for i, h in enumerate(hdr) if any(k in h for k in keys)), None)
-                col_code  = ci("CODE", "SYLLABUS", "UNIT")
-                col_subj  = ci("SUBJECT", "TITLE", "COMPONENT", "NAME")
-                col_date  = ci("DATE")
-                col_time  = ci("TIME", "START")
-                col_dur   = ci("DUR", "LENGTH", "HOURS", "MINS")
-                col_board = ci("BOARD", "AWARDING", "ORG")
+                # Subject header: "Biology A-level 7402"
+                hm = _AQA_SUBJ_HEADER.match(line)
+                if hm:
+                    current_subj      = hm.group(1).strip()
+                    current_subj_norm = norm_subj(current_subj)
+                    lv_tag            = hm.group(2).upper().replace("-", "").replace(" ", "")
+                    current_level     = "GCSE" if "GCSE" in lv_tag else forced_level
+                    continue
 
-                for row in table[1:]:
-                    if not row or all(not _clean(c) for c in row):
+                # Component line: "7127/1 Paper 1 Financial Accounting 3h 22 May 2026 am"
+                cm = _AQA_CODE_LINE.match(line)
+                if not cm:
+                    continue
+
+                code = cm.group(1)
+                if code in seen:
+                    continue
+
+                rest = cm.group(2)
+                dur  = _find_duration(rest)
+                dval = _find_date(rest)
+
+                session_time = ""
+                tokens = rest.strip().split()
+                if tokens and tokens[-1].lower() in ("am", "pm"):
+                    session_time = _session_to_time(tokens[-1])
+
+                subj_raw  = current_subj      or code
+                subj_norm = current_subj_norm or norm_subj(current_subj)
+                if not subj_norm or subj_norm == code:
+                    subj_raw, subj_norm = _find_subject(rest, code)
+
+                seen.add(code)
+                exams.append({
+                    "exam_code":     code,
+                    "subject_raw":   subj_raw,
+                    "subject_norm":  subj_norm,
+                    "date":          dval,
+                    "start_time":    session_time,
+                    "duration_mins": dur or 90,
+                    "board":         "AQA",
+                    "level":         current_level,
+                })
+
+    return exams
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# PDF PARSER — OCR  (GCSE / Cambridge Nationals table parser)
+# ═══════════════════════════════════════════════════════════════════════════════
+#
+# OCR qualification pages have this 5-column table structure:
+#   Code  |  Title  |  Duration  |  Day  |  Date/session
+#   J247/01 | Paper 1 (Foundation) | 1 h 45 min | Tue | 12 May pm
+#
+# Subject header rows span the full width, e.g. "Biology A" / "Mathematics".
+# Week-view pages and the calendar-index page contain no J/R codes — skipped.
+
+_OCR_CODE_RE   = re.compile(r"^(J\d{3}/\d{1,2}|R\d{3})\b", re.IGNORECASE)
+_OCR_DATE_SESS = re.compile(
+    r"(\d{1,2})\s+"
+    r"(January|February|March|April|May|June|July|August|September|"
+    r"October|November|December|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Oct|Nov|Dec)"
+    r"(?:\s+(\d{4}))?\s*(am|pm)?",
+    re.IGNORECASE,
+)
+_OCR_WEEK_RE   = re.compile(r"\d+\s*[–\-]\s*\d+\s+(May|June)\s+\(Week", re.IGNORECASE)
+
+
+def _ocr_date_session(cell: str, year: int = 2026):
+    """Parse '12 May pm' → (date_obj, '13:30').  Returns (None, '') on failure."""
+    m = _OCR_DATE_SESS.search(cell)
+    if not m:
+        return None, ""
+    day_s = m.group(1)
+    mon_s = m.group(2).capitalize()
+    yr_s  = m.group(3) or str(year)
+    sess  = (m.group(4) or "").lower()
+    for fmt in ("%d %B %Y", "%d %b %Y"):
+        try:
+            d = datetime.strptime(f"{day_s} {mon_s} {yr_s}", fmt).date()
+            return d, _session_to_time(sess)
+        except ValueError:
+            pass
+    return None, _session_to_time(sess)
+
+
+def _parse_ocr(pdf_path: str, forced_level: str) -> list[dict]:
+    exams: list[dict] = []
+    seen: set[str] = set()
+
+    with pdfplumber.open(pdf_path) as pdf:
+        for page in pdf.pages:
+            text = page.extract_text() or ""
+
+            # Skip week-view pages and the calendar-index page
+            if _OCR_WEEK_RE.search(text):
+                continue
+            if not re.search(r"\b[JR]\d{3}", text, re.IGNORECASE):
+                continue
+
+            tables = page.extract_tables()
+            if not tables:
+                continue
+
+            current_subj      = ""
+            current_subj_norm = ""
+
+            for table in tables:
+                for row in table:
+                    if not row:
                         continue
-                    cells = [_clean(c) for c in row]
-                    text  = " ".join(cells)
 
-                    code = cells[col_code] if col_code is not None and col_code < len(cells) else ""
-                    if not code:
-                        cm = code_re.search(text)
-                        code = cm.group(1) if cm else ""
-
-                    subj_raw = cells[col_subj] if col_subj is not None and col_subj < len(cells) else text
-
-                    dr = date_re.search(
-                        cells[col_date] if col_date is not None and col_date < len(cells) else text)
-                    date_raw = dr.group(0) if dr else ""
-                    date_obj = _parse_date(date_raw) or current_date
-
-                    tr = time_re.search(
-                        cells[col_time] if col_time is not None and col_time < len(cells) else text)
-                    start_time = tr.group(0) if tr else "09:00"
-
-                    dur_src = cells[col_dur] if col_dur is not None and col_dur < len(cells) else text
-                    dm = dur_re.search(dur_src)
-                    if dm:
-                        n, unit = int(dm.group(1)), dm.group(2).lower()
-                        duration = n * 60 if "hr" in unit or "hour" in unit else n
-                    else:
-                        duration = 90
-
-                    board_raw = cells[col_board] if col_board is not None and col_board < len(cells) else current_board
-                    board_norm = _norm_board(board_raw) if board_raw else current_board
-
-                    sn = _norm_sub(subj_raw)
-                    if not sn and not code:
+                    cells     = [str(c).strip() if c else "" for c in row]
+                    non_empty = [c for c in cells if c]
+                    if not non_empty:
                         continue
 
-                    parsed_any_table = True
+                    # Subject header: 1–2 non-empty cells, first cell is NOT a code
+                    if len(non_empty) <= 2 and not _OCR_CODE_RE.match(non_empty[0]):
+                        cand = non_empty[0]
+                        n    = norm_subj(cand)
+                        if n and n in _SUBJ_LABEL:
+                            current_subj      = cand
+                            current_subj_norm = n
+                        continue
+
+                    # Component row: find code cell
+                    code = ""
+                    for c in cells:
+                        if _OCR_CODE_RE.match(c.strip()):
+                            code = c.strip().upper()
+                            # Normalise single-digit suffix: J247/1 → J247/01
+                            code = re.sub(
+                                r"^([JR]\d{3})/(\d)$",
+                                lambda mm: f"{mm.group(1)}/0{mm.group(2)}",
+                                code,
+                            )
+                            break
+                    if not code or code in seen:
+                        continue
+
+                    # Duration: first cell containing 'h' or 'min'
+                    dur = 0
+                    for c in cells:
+                        d = _find_duration(c)
+                        if d:
+                            dur = d
+                            break
+
+                    # Date + session: scan cells for the date pattern
+                    dval = None
+                    session_time = ""
+                    for c in cells:
+                        dv, t = _ocr_date_session(c)
+                        if dv:
+                            dval, session_time = dv, t
+                            break
+                        if t and not session_time:
+                            session_time = t
+
+                    # Subject from running header; fall back to title cell
+                    subj_raw  = current_subj
+                    subj_norm = current_subj_norm
+                    if not subj_norm:
+                        title = cells[1] if len(cells) > 1 else ""
+                        subj_raw, subj_norm = _find_subject(
+                            current_subj + " " + title, code)
+
+                    seen.add(code)
                     exams.append({
-                        "exam_code":    code,
-                        "subject_raw":  subj_raw,
-                        "subject_norm": sn,
-                        "date":         date_obj,
-                        "date_raw":     date_raw,
-                        "start_time":   start_time,
-                        "duration_mins":duration,
-                        "board_norm":   board_norm,
-                        "source_pdf":   os.path.basename(pdf_path),
-                    })
-
-            # Fallback: raw text
-            if not parsed_any_table:
-                text = page.extract_text() or ""
-                for line in text.splitlines():
-                    line = line.strip()
-                    if not line:
-                        continue
-                    for b, bn in _BOARD_MAP.items():
-                        if b in line.upper():
-                            current_board = bn
-                    dm = date_re.search(line)
-                    if dm and len(line) < 70:
-                        current_date = _parse_date(dm.group(0))
-                        continue
-                    cm = code_re.search(line)
-                    if not cm:
-                        continue
-                    code = cm.group(1)
-                    dr = date_re.search(line)
-                    date_raw = dr.group(0) if dr else ""
-                    tr = time_re.search(line)
-                    start_time = tr.group(0) if tr else "09:00"
-                    dur_m = dur_re.search(line)
-                    if dur_m:
-                        n, unit = int(dur_m.group(1)), dur_m.group(2).lower()
-                        duration = n * 60 if "hr" in unit or "hour" in unit else n
-                    else:
-                        duration = 90
-                    sn = _norm_sub(line)
-                    exams.append({
-                        "exam_code":    code,
-                        "subject_raw":  line,
-                        "subject_norm": sn,
-                        "date":         _parse_date(date_raw) or current_date,
-                        "date_raw":     date_raw,
-                        "start_time":   start_time,
-                        "duration_mins":duration,
-                        "board_norm":   current_board,
-                        "source_pdf":   os.path.basename(pdf_path),
+                        "exam_code":     code,
+                        "subject_raw":   subj_raw,
+                        "subject_norm":  subj_norm,
+                        "date":          dval,
+                        "start_time":    session_time,
+                        "duration_mins": dur or 60,
+                        "board":         "OCR",
+                        "level":         forced_level,
                     })
 
     return exams
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# REPORTLAB STYLE HELPERS
-# ─────────────────────────────────────────────────────────────────────────────
+# ═══════════════════════════════════════════════════════════════════════════════
+# PDF PARSER — Generic fallback  (Edexcel, WJEC, unknown)
+# ═══════════════════════════════════════════════════════════════════════════════
 
-def _make_styles():
+def _find_exam_code_generic(text: str) -> str:
+    """Match Edexcel-style codes (1BI01F, 8HI01A) and 4-digit/component codes."""
+    m = re.search(r"\b(\d{4}/[0-9A-Z]{1,3})\b", text)
+    if m:
+        return m.group(1)
+    m = re.search(r"\b([0-9][A-Z]{2,4}[0-9]{2,3}[A-Z0-9\-]{0,4})\b", text)
+    if m:
+        return m.group(1)
+    return ""
+
+
+def _parse_generic(pdf_path: str, forced_level: str, board: str) -> list[dict]:
+    exams: list[dict] = []
+    seen: set[str] = set()
+
+    with pdfplumber.open(pdf_path) as pdf:
+        current_date  = None
+        current_time  = ""
+        current_level = forced_level
+
+        for page in pdf.pages:
+            text   = page.extract_text() or ""
+            tables = page.extract_tables() or []
+
+            for table in tables:
+                for row in table:
+                    if not row:
+                        continue
+                    cells    = [str(c).strip() if c else "" for c in row]
+                    row_text = " ".join(cells)
+                    d = _find_date(row_text)
+                    if d:
+                        current_date = d
+                    code = _find_exam_code_generic(row_text)
+                    if not code or code in seen:
+                        continue
+                    dur = _find_duration(row_text)
+                    t   = ""
+                    for c in reversed(cells):
+                        if c.strip().lower() in ("am", "pm"):
+                            t = _session_to_time(c)
+                            break
+                    subj_raw, subj_norm = _find_subject(row_text, code)
+                    seen.add(code)
+                    exams.append({
+                        "exam_code": code, "subject_raw": subj_raw,
+                        "subject_norm": subj_norm, "date": current_date,
+                        "start_time": t or current_time,
+                        "duration_mins": dur or 90,
+                        "board": board, "level": current_level,
+                    })
+
+            for line in text.split("\n"):
+                line = line.strip()
+                if not line:
+                    continue
+                d = _find_date(line)
+                if d:
+                    current_date = d
+                t = re.search(r"\b(\d{1,2}:\d{2})\b", line)
+                if t:
+                    current_time = t.group(1)
+                code = _find_exam_code_generic(line)
+                if not code or code in seen:
+                    continue
+                dur = _find_duration(line)
+                subj_raw, subj_norm = _find_subject(line, code)
+                seen.add(code)
+                exams.append({
+                    "exam_code": code, "subject_raw": subj_raw,
+                    "subject_norm": subj_norm, "date": current_date,
+                    "start_time": current_time,
+                    "duration_mins": dur or 90,
+                    "board": board, "level": current_level,
+                })
+
+    return exams
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# PDF PARSER — public entry point
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def parse_board_pdf(pdf_path: str, forced_level: str) -> list[dict]:
+    """
+    Auto-detect board from filename / first-page text, then dispatch
+    to the appropriate parser.  Returns a deduplicated list of exam dicts.
+    """
+    fn = os.path.basename(pdf_path).upper()
+
+    with pdfplumber.open(pdf_path) as pdf:
+        first_text = (pdf.pages[0].extract_text() or "").upper() if pdf.pages else ""
+
+    board = ""
+    for k, v in _BOARD_NORM.items():
+        if k in fn or k in first_text:
+            board = v
+            break
+
+    if board == "AQA":
+        return _parse_aqa(pdf_path, forced_level)
+    if board == "OCR":
+        return _parse_ocr(pdf_path, forced_level)
+    return _parse_generic(pdf_path, forced_level, board or "UNKNOWN")
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# EXAM FILTERING & SESSION COLLAPSING
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def filter_active_exams(exams: list[dict], candidates: pd.DataFrame,
+                        board_map: dict) -> pd.DataFrame:
+    """
+    Keep only exams that at least one candidate is sitting.
+    Matching: subject_norm + level + board (board check skipped if not mapped).
+    """
+    if not exams:
+        return pd.DataFrame()
+
+    school_needs: dict[tuple, set] = defaultdict(set)
+    for _, cand in candidates.iterrows():
+        lv = cand["Level_Norm"]
+        for sub in cand["Subjects"]:
+            brd = board_map.get(lv, {}).get(sub, "")
+            school_needs[(lv, sub)].add(brd)
+
+    active = []
+    for ex in exams:
+        sn = ex["subject_norm"]
+        lv = ex.get("level", "")
+        bn = ex.get("board", "")
+        for (req_lv, req_sub), boards in school_needs.items():
+            if req_sub != sn:
+                continue
+            if lv and req_lv and lv != req_lv:
+                continue
+            if bn and boards and "" not in boards and bn not in boards:
+                continue
+            active.append(ex)
+            break
+
+    if not active:
+        return pd.DataFrame()
+
+    df = pd.DataFrame(active)
+    df["date"] = df["date"].apply(lambda d: pd.Timestamp(d) if d else pd.NaT)
+    df["_sk"]  = df["date"].apply(sort_key)
+    df = df.sort_values(["_sk", "start_time"]).drop(columns=["_sk"])
+    return df.reset_index(drop=True)
+
+
+def candidate_sits(cand, ex) -> bool:
+    """True if this candidate sits this exam component."""
+    sn = ex.get("subject_norm", "") if hasattr(ex, "get") else ex["subject_norm"]
+    lv = ex.get("level", "")        if hasattr(ex, "get") else ex["level"]
+    cand_lv   = cand.get("Level_Norm", "") if hasattr(cand, "get") else cand["Level_Norm"]
+    cand_subs = cand.get("Subjects",  [])  if hasattr(cand, "get") else cand["Subjects"]
+    if isinstance(cand_subs, str):
+        cand_subs = [s.strip() for s in cand_subs.split(",")]
+    if sn not in cand_subs:
+        return False
+    if lv and cand_lv and lv != cand_lv:
+        return False
+    return True
+
+
+def make_sessions(exams_df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Collapse component papers of the same subject+level+board+date+time into
+    one session row.  all_codes lists every component code for that session.
+    """
+    if exams_df.empty:
+        return exams_df.copy()
+
+    df = exams_df.copy()
+    df["_ds"] = df["date"].apply(
+        lambda d: d.strftime("%Y-%m-%d") if pd.notna(d) and d is not None else "TBC")
+
+    sessions = []
+    for _, grp in df.groupby(
+            ["subject_norm", "level", "board", "start_time", "_ds"],
+            sort=False, dropna=False):
+        rep = grp.iloc[0].to_dict()
+        rep["all_codes"] = ", ".join(grp["exam_code"].dropna().astype(str).tolist())
+        lv_label = {"GCSE": "GCSE", "ALEVEL": "A-Level"}.get(
+            str(rep.get("level", "")), str(rep.get("level", "")))
+        subj = _SUBJ_LABEL.get(rep.get("subject_norm", ""), rep.get("subject_norm", ""))
+        rep["session_label"] = f"{subj} ({lv_label})" if lv_label else subj
+        sessions.append(rep)
+
+    out = pd.DataFrame(sessions).drop(columns=["_ds"], errors="ignore")
+    out["_sk"] = out["date"].apply(sort_key)
+    out = out.sort_values(["_sk", "start_time"]).drop(columns=["_sk"])
+    return out.reset_index(drop=True)
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# ROOM ALLOCATOR
+# ═══════════════════════════════════════════════════════════════════════════════
+
+class RoomAllocator:
+    """
+    Priority:
+      1. Needs separate room (Reader / Scribe / Sep) → G21, G23, G22, any special
+      2. Needs laptop only                           → T11, any laptop room
+      3. Extra time only                             → SHXT, SH
+      4. No AA                                       → SH, SHXT
+      Overflow labels are returned if all suitable rooms are full.
+    """
+
+    def __init__(self, rooms_df: pd.DataFrame):
+        self._rooms: dict[str, dict] = {}
+        self._used:  dict[str, dict] = defaultdict(lambda: defaultdict(int))
+
+        if rooms_df is None or rooms_df.empty:
+            defaults = [
+                ("G21",  1,   True,  True),
+                ("G22",  30,  True,  True),
+                ("G23",  1,   True,  True),
+                ("SH",   200, False, False),
+                ("SHXT", 50,  False, False),
+                ("T11",  10,  False, True),
+            ]
+            for name, cap, sep, laptop in defaults:
+                self._rooms[name] = {"cap": cap, "sep": sep, "laptop": laptop}
+        else:
+            for _, r in rooms_df.iterrows():
+                name = clean(r["Room_Name"])
+                if not name:
+                    continue
+                self._rooms[name] = {
+                    "cap":    int(r.get("Capacity", 30)),
+                    "sep":    bool(r.get("Is_Special", False)),
+                    "laptop": bool(r.get("Has_Laptop", False)),
+                }
+
+    def _free(self, sk: str, room: str) -> int:
+        return self._rooms.get(room, {}).get("cap", 0) - self._used[sk][room]
+
+    def _take(self, sk: str, room: str) -> str:
+        self._used[sk][room] += 1
+        return room
+
+    def assign(self, session_key: str, aa: dict) -> str:
+        needs_sep    = aa.get("reader") or aa.get("scribe") or aa.get("sep_room")
+        needs_laptop = aa.get("laptop")
+        extra_time   = aa.get("extra_25") or aa.get("extra_50")
+
+        if needs_sep:
+            for name in ("G21", "G23", "G22"):
+                if name in self._rooms and self._free(session_key, name) > 0:
+                    return self._take(session_key, name)
+            for name in sorted(self._rooms):
+                if self._rooms[name]["sep"] and self._free(session_key, name) > 0:
+                    return self._take(session_key, name)
+            return "⚠ OVERFLOW-SEP (arrange separately)"
+
+        if needs_laptop:
+            for name in ("T11",):
+                if name in self._rooms and self._free(session_key, name) > 0:
+                    return self._take(session_key, name)
+            for name in sorted(self._rooms):
+                if self._rooms[name]["laptop"] and self._free(session_key, name) > 0:
+                    return self._take(session_key, name)
+            return "⚠ OVERFLOW-LAPTOP (arrange separately)"
+
+        if extra_time:
+            for name in ("SHXT", "SH"):
+                if name in self._rooms and self._free(session_key, name) > 0:
+                    return self._take(session_key, name)
+            for name in sorted(self._rooms):
+                if not self._rooms[name]["sep"] and self._free(session_key, name) > 0:
+                    return self._take(session_key, name)
+            return "⚠ OVERFLOW-SHXT"
+
+        for name in ("SH", "SHXT"):
+            if name in self._rooms and self._free(session_key, name) > 0:
+                return self._take(session_key, name)
+        for name in sorted(self._rooms):
+            if not self._rooms[name]["sep"] and self._free(session_key, name) > 0:
+                return self._take(session_key, name)
+        return "OVERFLOW"
+
+
+def allocate_rooms(sessions: pd.DataFrame, candidates: pd.DataFrame,
+                   rooms_df: pd.DataFrame) -> dict:
+    """Returns {(exam_code, entry_number): room_name}."""
+    allocator  = RoomAllocator(rooms_df)
+    allocation = {}
+    for _, session in sessions.iterrows():
+        code = str(session.get("exam_code", ""))
+        for _, cand in candidates.iterrows():
+            if candidate_sits(cand, session):
+                allocation[(code, cand["Entry_Number"])] = allocator.assign(
+                    code, cand["AA"])
+    return allocation
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# PDF STYLES
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def make_styles() -> dict:
     def ps(name, **kw):
         return ParagraphStyle(name, **kw)
     return {
-        "doc_title":  ps("DocTitle",  fontName="Helvetica-Bold", fontSize=20, textColor=NAVY,
-                         spaceAfter=3),
-        "doc_sub":    ps("DocSub",    fontName="Helvetica", fontSize=9,
-                         textColor=colors.HexColor("#555555"), spaceAfter=6),
-        "section":    ps("Section",   fontName="Helvetica-Bold", fontSize=11,
-                         textColor=NAVY, spaceBefore=8, spaceAfter=3),
-        "normal":     ps("Normal9",   fontName="Helvetica", fontSize=9, leading=12),
-        "small":      ps("Small7",    fontName="Helvetica", fontSize=7, leading=9,
-                         textColor=colors.HexColor("#444444")),
-        "red_bold":   ps("RedBold",   fontName="Helvetica-Bold", fontSize=9, textColor=RED),
-        "centre":     ps("Centre9",   fontName="Helvetica", fontSize=8,
-                         alignment=TA_CENTER, leading=10),
-        # Card-specific
-        "card_name":  ps("CardName",  fontName="Helvetica-Bold", fontSize=16,
-                         textColor=WHITE, leading=20),
-        "card_entry": ps("CardEntry", fontName="Helvetica-Bold", fontSize=10,
-                         textColor=NAVY, leading=14),
-        "card_body":  ps("CardBody",  fontName="Helvetica", fontSize=9, leading=13),
-        "card_aa":    ps("CardAA",    fontName="Helvetica-Bold", fontSize=10,
-                         textColor=RED, leading=14),
+        "title":    ps("title",    fontName="Helvetica-Bold", fontSize=18,
+                        textColor=NAVY, spaceAfter=4, leading=22),
+        "subtitle": ps("subtitle", fontName="Helvetica", fontSize=9,
+                        textColor=colors.HexColor("#444"), spaceAfter=6),
+        "h2":       ps("h2",       fontName="Helvetica-Bold", fontSize=12,
+                        textColor=NAVY, spaceAfter=3, spaceBefore=8),
+        "body":     ps("body",     fontName="Helvetica", fontSize=9,
+                        leading=13, spaceAfter=2),
+        "small":    ps("small",    fontName="Helvetica", fontSize=8,
+                        textColor=colors.grey, leading=11),
+        "warn":     ps("warn",     fontName="Helvetica-Bold", fontSize=8,
+                        textColor=RED, leading=11, spaceBefore=2, spaceAfter=2),
+        "centre":   ps("centre",   fontName="Helvetica", fontSize=8,
+                        textColor=MGREY, alignment=1),
+        "cc_name":  ps("cc_name",  fontName="Helvetica-Bold", fontSize=11,
+                        textColor=WHITE, leading=14),
+        "cc_entry": ps("cc_entry", fontName="Helvetica", fontSize=8.5,
+                        textColor=colors.HexColor("#222"), leading=12),
+        "cc_body":  ps("cc_body",  fontName="Helvetica", fontSize=8,
+                        textColor=colors.HexColor("#333"), leading=11),
+        "cc_aa":    ps("cc_aa",    fontName="Helvetica-Bold", fontSize=8,
+                        textColor=RED, leading=11),
     }
 
 
-def _hdr_style(n_data_rows=1):
-    """TableStyle: navy header, alternating grey rows, grid."""
+def hdr_style(compact=False) -> TableStyle:
+    pad = 3 if compact else 5
     return TableStyle([
-        ("BACKGROUND",    (0, 0), (-1, 0), NAVY),
-        ("TEXTCOLOR",     (0, 0), (-1, 0), WHITE),
-        ("FONTNAME",      (0, 0), (-1, 0), "Helvetica-Bold"),
-        ("FONTSIZE",      (0, 0), (-1, 0), 8),
-        ("FONTNAME",      (0, 1), (-1, -1), "Helvetica"),
-        ("FONTSIZE",      (0, 1), (-1, -1), 8),
-        ("ROWBACKGROUNDS",(0, 1), (-1, -1), [WHITE, LGREY]),
-        ("GRID",          (0, 0), (-1, -1), 0.35, MGREY),
-        ("VALIGN",        (0, 0), (-1, -1), "MIDDLE"),
-        ("TOPPADDING",    (0, 0), (-1, -1), 3),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
-        ("LEFTPADDING",   (0, 0), (-1, -1), 5),
-        ("RIGHTPADDING",  (0, 0), (-1, -1), 5),
+        ("FONTNAME",       (0, 0), (-1,  0),  "Helvetica-Bold"),
+        ("FONTSIZE",       (0, 0), (-1, -1),  8 if compact else 9),
+        ("BACKGROUND",     (0, 0), (-1,  0),  NAVY),
+        ("TEXTCOLOR",      (0, 0), (-1,  0),  WHITE),
+        ("ROWBACKGROUNDS", (0, 1), (-1, -1),  [LGREY, WHITE]),
+        ("GRID",           (0, 0), (-1, -1),  0.3, MGREY),
+        ("VALIGN",         (0, 0), (-1, -1),  "MIDDLE"),
+        ("LEFTPADDING",    (0, 0), (-1, -1),  pad),
+        ("RIGHTPADDING",   (0, 0), (-1, -1),  pad),
+        ("TOPPADDING",     (0, 0), (-1, -1),  pad),
+        ("BOTTOMPADDING",  (0, 0), (-1, -1),  pad),
     ])
 
 
-def _page_hdr(st, title, subtitle=""):
-    items = [Paragraph(title, st["doc_title"])]
+def page_header(st: dict, title: str, subtitle: str = "") -> list:
+    items = [Paragraph(title, st["title"])]
     if subtitle:
-        items.append(Paragraph(subtitle, st["doc_sub"]))
-    items.append(HRFlowable(width="100%", thickness=2, color=GOLD, spaceAfter=6))
+        items.append(Paragraph(subtitle, st["subtitle"]))
+    items.append(Spacer(1, 4))
     return items
 
 
-def _sort_date(d):
-    """Return a sortable value from a date object or None."""
-    if d and not (isinstance(d, float) and pd.isna(d)):
-        return d
-    return datetime(2099, 12, 31).date()
+# ═══════════════════════════════════════════════════════════════════════════════
+# DOCUMENT GENERATORS
+# ═══════════════════════════════════════════════════════════════════════════════
 
+def gen_candidate_cards(candidates: pd.DataFrame, out_dir: str, st: dict) -> str:
+    """01_Candidate_Cards.pdf — 4-up landscape, photo box, AA highlighted."""
+    path   = os.path.join(out_dir, "01_Candidate_Cards.pdf")
+    PW, PH = landscape(A4)
+    MARG   = 6 * mm
+    GAP    = 3 * mm
+    CARD_W = (PW - 2 * MARG - GAP) / 2
+    CARD_H = (PH - 2 * MARG - GAP) / 2
+    NAME_H = 14 * mm
+    BODY_H = CARD_H - NAME_H
+    PHOTO  = 26 * mm
+    TEXT_W = CARD_W - PHOTO - 10 * mm
 
-# ─────────────────────────────────────────────────────────────────────────────
-# DOCUMENT 01 – CANDIDATE CARDS  (4-up landscape A4)
-# ─────────────────────────────────────────────────────────────────────────────
+    positions = [
+        (MARG,            MARG + CARD_H + GAP),
+        (MARG + CARD_W + GAP, MARG + CARD_H + GAP),
+        (MARG,            MARG),
+        (MARG + CARD_W + GAP, MARG),
+    ]
 
-def gen_candidate_cards(df, out_dir, st):
-    path = os.path.join(out_dir, "01_Candidate_Cards.pdf")
+    df = candidates.sort_values(["Last_Name", "First_Name"]).reset_index(drop=True)
 
-    # Landscape A4: 297 × 210 mm  →  usable with 8mm margins = 281 × 194 mm
-    # 2 cols × 2 rows:  each card ~138 × 95 mm (leaving 5mm gutters)
-    PAGE_W = 297 * mm
-    PAGE_H = 210 * mm
-    MARG   = 8  * mm
-    GUTTER = 5  * mm
-    CARD_W = (PAGE_W - 2 * MARG - GUTTER) / 2        # ≈ 138 mm
-    CARD_H = (PAGE_H - 2 * MARG - GUTTER) / 2        # ≈ 94.5 mm
-    PHOTO  = 36 * mm                                  # square photo placeholder
-    TEXT_W = CARD_W - PHOTO - 4 * mm
+    def build_card(cand: pd.Series) -> Table:
+        aa_sum = cand["AA_Summary"]
+        has_aa = aa_sum != "None"
 
-    doc = SimpleDocTemplate(
-        path, pagesize=landscape(A4),
-        leftMargin=MARG, rightMargin=MARG,
-        topMargin=MARG, bottomMargin=MARG)
-
-    sorted_df = df.sort_values(["Last_Name", "First_Name"]).reset_index(drop=True)
-    story = []
-
-    def build_card(cand):
-        aa   = cand.get("AA_Summary", "None")
-        has_aa = (aa != "None")
-
-        # ── Name banner (full-width navy strip) ──────────────────────────
         name_tbl = Table(
-            [[Paragraph(f"{cand['First_Name']} {cand['Last_Name']}", st["card_name"])]],
-            colWidths=[CARD_W - 2])
+            [[Paragraph(f"{cand['First_Name']} {cand['Last_Name']}", st["cc_name"])]],
+            colWidths=[CARD_W], rowHeights=[NAME_H])
         name_tbl.setStyle(TableStyle([
-            ("BACKGROUND",    (0,0), (-1,-1), NAVY),
-            ("LEFTPADDING",   (0,0), (-1,-1), 7),
-            ("RIGHTPADDING",  (0,0), (-1,-1), 5),
-            ("TOPPADDING",    (0,0), (-1,-1), 6),
-            ("BOTTOMPADDING", (0,0), (-1,-1), 6),
+            ("BACKGROUND",    (0, 0), (-1, -1), NAVY),
+            ("LEFTPADDING",   (0, 0), (-1, -1), 8),
+            ("RIGHTPADDING",  (0, 0), (-1, -1), 6),
+            ("VALIGN",        (0, 0), (-1, -1), "MIDDLE"),
+            ("TOPPADDING",    (0, 0), (-1, -1), 0),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
         ]))
 
-        # ── Left: info ────────────────────────────────────────────────────
-        info = [
-            [Paragraph(
-                f"<b>Entry:</b> {cand['Display_Entry']}&nbsp;&nbsp;&nbsp;"
-                f"<b>Level:</b> {cand.get('Level','')}",
-                st["card_entry"])],
-            [Paragraph(
-                f"<b>Subjects:</b> {cand.get('All_Subjects_Display','')}",
-                st["card_body"])],
-            [Paragraph("<b>Access Arrangements:</b>", st["card_body"])],
-            [Paragraph(aa, st["card_aa"] if has_aa else st["card_body"])],
+        info_rows = [
+            [Paragraph(f"<b>Entry:</b> {cand['Display_Entry']}&nbsp;&nbsp;"
+                       f"<b>Level:</b> {cand['Level']}", st["cc_entry"])],
+            [Paragraph(f"<b>Subjects:</b> {cand['Subjects_Display']}", st["cc_body"])],
+            [Spacer(1, 4)],
+            [Paragraph("<b>Access Arrangements:</b>", st["cc_body"])],
+            [Paragraph(aa_sum, st["cc_aa"] if has_aa else st["cc_body"])],
         ]
-        info_tbl = Table(info, colWidths=[TEXT_W])
+        info_tbl = Table(info_rows, colWidths=[TEXT_W])
         aa_bg = AMBER if has_aa else LGREY
         info_tbl.setStyle(TableStyle([
-            ("VALIGN",        (0,0), (-1,-1), "TOP"),
-            ("LEFTPADDING",   (0,0), (-1,-1), 0),
-            ("RIGHTPADDING",  (0,0), (-1,-1), 2),
-            ("TOPPADDING",    (0,0), (-1,-1), 2),
-            ("BOTTOMPADDING", (0,0), (-1,-1), 2),
-            ("BACKGROUND",    (0,2), (-1,-1), aa_bg),
+            ("VALIGN",        (0, 0), (-1, -1), "TOP"),
+            ("LEFTPADDING",   (0, 0), (-1, -1), 0),
+            ("RIGHTPADDING",  (0, 0), (-1, -1), 2),
+            ("TOPPADDING",    (0, 0), (-1, -1), 2),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 2),
+            ("BACKGROUND",    (0, 3), (-1, -1), aa_bg),
+            ("TOPPADDING",    (0, 3), (-1, 3),  3),
+            ("LINEABOVE",     (0, 3), (-1, 3),  0.5, GOLD if has_aa else MGREY),
         ]))
 
-        # ── Right: photo box ──────────────────────────────────────────────
         photo_tbl = Table(
             [[Paragraph("PHOTO", st["centre"])]],
-            colWidths=[PHOTO - 4], rowHeights=[PHOTO - 4])
+            colWidths=[PHOTO], rowHeights=[PHOTO])
         photo_tbl.setStyle(TableStyle([
-            ("BOX",    (0,0), (-1,-1), 0.7, MGREY),
-            ("VALIGN", (0,0), (-1,-1), "MIDDLE"),
-            ("ALIGN",  (0,0), (-1,-1), "CENTER"),
-            ("TEXTCOLOR", (0,0), (-1,-1), MGREY),
+            ("BOX",    (0, 0), (-1, -1), 1.0, MGREY),
+            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+            ("ALIGN",  (0, 0), (-1, -1), "CENTER"),
         ]))
 
-        body_tbl = Table([[info_tbl, photo_tbl]], colWidths=[TEXT_W, PHOTO])
+        body_tbl = Table(
+            [[info_tbl, photo_tbl]],
+            colWidths=[TEXT_W, PHOTO + 8 * mm], rowHeights=[BODY_H])
         body_tbl.setStyle(TableStyle([
-            ("VALIGN",        (0,0), (-1,-1), "TOP"),
-            ("LEFTPADDING",   (0,0), (-1,-1), 0),
-            ("RIGHTPADDING",  (0,0), (-1,-1), 0),
-            ("TOPPADDING",    (0,0), (-1,-1), 0),
-            ("BOTTOMPADDING", (0,0), (-1,-1), 0),
+            ("BACKGROUND",    (0, 0), (-1, -1), LGREY),
+            ("VALIGN",        (0, 0), (-1, -1), "TOP"),
+            ("VALIGN",        (1, 0), (1,  0),  "MIDDLE"),
+            ("LEFTPADDING",   (0, 0), (-1, -1), 7),
+            ("RIGHTPADDING",  (0, 0), (-1, -1), 7),
+            ("TOPPADDING",    (0, 0), (-1, -1), 6),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
         ]))
 
-        # ── Outer card ────────────────────────────────────────────────────
-        card_inner = Table([[name_tbl], [body_tbl]], colWidths=[CARD_W - 2])
-        card_inner.setStyle(TableStyle([
-            ("BOX",           (0,0), (-1,-1), 1.8, NAVY),
-            ("BACKGROUND",    (0,1), (-1,-1), LGREY),
-            ("LEFTPADDING",   (0,1), (-1,-1), 6),
-            ("RIGHTPADDING",  (0,1), (-1,-1), 4),
-            ("TOPPADDING",    (0,1), (-1,-1), 5),
-            ("BOTTOMPADDING", (0,1), (-1,-1), 4),
-            ("LEFTPADDING",   (0,0), (-1,0), 0),
-            ("RIGHTPADDING",  (0,0), (-1,0), 0),
-            ("TOPPADDING",    (0,0), (-1,0), 0),
-            ("BOTTOMPADDING", (0,0), (-1,0), 0),
+        card = Table([[name_tbl], [body_tbl]],
+                     colWidths=[CARD_W], rowHeights=[NAME_H, BODY_H])
+        card.setStyle(TableStyle([
+            ("BOX",           (0, 0), (-1, -1), 2.0, NAVY),
+            ("LEFTPADDING",   (0, 0), (-1, -1), 0),
+            ("RIGHTPADDING",  (0, 0), (-1, -1), 0),
+            ("TOPPADDING",    (0, 0), (-1, -1), 0),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
         ]))
+        return card
 
-        wrapper = Table([[card_inner]], colWidths=[CARD_W], rowHeights=[CARD_H])
-        wrapper.setStyle(TableStyle([
-            ("VALIGN",        (0,0), (-1,-1), "TOP"),
-            ("LEFTPADDING",   (0,0), (-1,-1), 1),
-            ("RIGHTPADDING",  (0,0), (-1,-1), 1),
-            ("TOPPADDING",    (0,0), (-1,-1), 1),
-            ("BOTTOMPADDING", (0,0), (-1,-1), 1),
-        ]))
-        return wrapper
-
-    for page_start in range(0, len(sorted_df), 4):
-        if page_start > 0:
-            story.append(PageBreak())
-        page_c = sorted_df.iloc[page_start: page_start + 4]
-        rows = []
-        for ri in range(0, 4, 2):
-            pair = []
-            for ci in range(2):
-                idx = ri + ci
-                if idx < len(page_c):
-                    pair.append(build_card(page_c.iloc[idx]))
-                else:
-                    pair.append("")
-            rows.append(pair)
-
-        grid = Table(rows, colWidths=[CARD_W, CARD_W], rowHeights=[CARD_H, CARD_H])
-        grid.setStyle(TableStyle([
-            ("VALIGN",        (0,0), (-1,-1), "TOP"),
-            ("LEFTPADDING",   (0,0), (-1,-1), GUTTER / 2),
-            ("RIGHTPADDING",  (0,0), (-1,-1), GUTTER / 2),
-            ("TOPPADDING",    (0,0), (-1,-1), GUTTER / 2),
-            ("BOTTOMPADDING", (0,0), (-1,-1), GUTTER / 2),
-        ]))
-        story.append(grid)
-
-    doc.build(story)
+    c = rl_canvas.Canvas(path, pagesize=landscape(A4))
+    for i, (_, cand) in enumerate(df.iterrows()):
+        if i % 4 == 0 and i > 0:
+            c.showPage()
+        card = build_card(cand)
+        card.wrapOn(c, CARD_W, CARD_H)
+        card.drawOn(c, *positions[i % 4])
+    c.save()
     return path
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# DOCUMENT 02 – GENERAL TIMETABLE
-# ─────────────────────────────────────────────────────────────────────────────
-
-def gen_general_timetable(exams_df, out_dir, st, school=""):
+def gen_general_timetable(exams_df: pd.DataFrame, out_dir: str, st: dict,
+                           school: str = "") -> str:
+    """02_General_Timetable.pdf — all active exams grouped by date."""
     path = os.path.join(out_dir, "02_General_Timetable.pdf")
     doc  = SimpleDocTemplate(path, pagesize=A4,
-                             leftMargin=20*mm, rightMargin=20*mm,
-                             topMargin=20*mm, bottomMargin=20*mm)
-    story = _page_hdr(
-        st, "General Examination Timetable",
-        f"{school + '   —   ' if school else ''}Active Exams Only   —   "
-        f"Generated {datetime.now().strftime('%d %B %Y')}")
+                             leftMargin=18*mm, rightMargin=18*mm,
+                             topMargin=18*mm,  bottomMargin=18*mm)
+    st2   = make_styles()
+    story = page_header(st2, "General Examination Timetable",
+                        f"{school} — Active Exams Only — "
+                        f"Generated {datetime.now().strftime('%d %B %Y')}")
 
     if exams_df.empty:
-        story.append(Paragraph("No active exams found. Please select exam-board PDF timetables.", st["normal"]))
+        story.append(Paragraph(
+            "No active exams found. Load board timetable PDFs to populate.", st2["body"]))
         doc.build(story)
         return path
 
     df = exams_df.copy()
-    df["_sd"] = df["date"].apply(_sort_date)
-    df = df.sort_values(["board_norm", "_sd", "start_time"]).reset_index(drop=True)
+    df["_sk"] = df["date"].apply(sort_key)
+    df = df.sort_values(["_sk", "level", "start_time"]).reset_index(drop=True)
+    df["_ds"]  = df["date"].apply(
+        lambda d: d.strftime("%Y-%m-%d") if pd.notna(d) and d is not None else "TBC")
+    df["_dlb"] = df["date"].apply(
+        lambda d: d.strftime("%A %d %B %Y") if pd.notna(d) and d is not None else "Date TBC")
 
-    for board, grp in df.groupby("board_norm", sort=True):
-        story.append(Paragraph(f"Awarding Organisation: {board}", st["section"]))
-        rows = [["Date", "Day", "Start", "Duration", "Code", "Subject / Component", "Candidates"]]
-        for _, ex in grp.iterrows():
-            d   = ex["date"]
-            dur = int(ex.get("duration_mins") or 0)
-            rows.append([
-                d.strftime("%d/%m/%Y") if d else _clean(ex.get("date_raw", "TBC")),
-                d.strftime("%A")        if d else "",
-                _clean(ex.get("start_time", "—")),
-                f"{dur//60}h {dur%60:02d}m" if dur else "—",
-                _clean(ex.get("exam_code", "")),
-                _clean(ex.get("subject_raw") or ex.get("subject_norm", "")),
-                str(ex.get("candidate_count", "")),
-            ])
+    for date_str, group in df.groupby("_ds", sort=True):
+        date_label = group.iloc[0]["_dlb"]
+        story.append(Paragraph(date_label, st2["h2"]))
 
-        tbl = Table(rows, colWidths=[22*mm, 20*mm, 13*mm, 17*mm, 22*mm, 58*mm, 18*mm],
-                    repeatRows=1)
-        tbl.setStyle(_hdr_style())
-        story.append(tbl)
-        story.append(Spacer(1, 5))
-
-    doc.build(story)
-    return path
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# DOCUMENT 03 – INDIVIDUAL TIMETABLES
-# ─────────────────────────────────────────────────────────────────────────────
-
-def gen_individual_timetables(df, exams_df, allocation, out_dir, st):
-    path = os.path.join(out_dir, "03_Individual_Timetables.pdf")
-    doc  = SimpleDocTemplate(path, pagesize=A4,
-                             leftMargin=20*mm, rightMargin=20*mm,
-                             topMargin=20*mm, bottomMargin=20*mm)
-    story = []
-    first = True
-
-    sorted_df = df.sort_values(["Last_Name", "First_Name"]).reset_index(drop=True)
-
-    for _, cand in sorted_df.iterrows():
-        if not first:
-            story.append(PageBreak())
-        first = False
-
-        story += _page_hdr(
-            st,
-            f"{cand['First_Name']} {cand['Last_Name']}",
-            f"Entry: {cand['Display_Entry']}   |   Level: {cand.get('Level','')}   |   "
-            f"Subjects: {cand.get('All_Subjects_Display','')}")
-
-        aa = cand.get("AA_Summary", "None")
-        if aa != "None":
-            story.append(Paragraph(f"Access Arrangements: {aa}", st["red_bold"]))
-            story.append(Spacer(1, 4))
-
-        cand_subs = set(s.strip() for s in str(cand.get("All_Subjects","")).split(",") if s.strip())
-        cand_bsm  = cand.get("Board_Subject_Map", {})  # {subj: board}
-
-        def cand_sits(ex_row):
-            sn = _clean(ex_row.get("subject_norm",""))
-            if sn not in cand_subs:
-                return False
-            # Board filter only if we know the board for that subject
-            expected = cand_bsm.get(sn,"")
-            actual   = _clean(ex_row.get("board_norm",""))
-            if expected and actual and expected != actual:
-                return False
-            return True
-
-        my_exams = exams_df[exams_df.apply(cand_sits, axis=1)].copy()
-        if my_exams.empty:
-            story.append(Paragraph("No matched exams found.", st["normal"]))
-            continue
-
-        my_exams["_sd"] = my_exams["date"].apply(_sort_date)
-        my_exams = my_exams.sort_values(["_sd", "start_time"]).reset_index(drop=True)
-
-        rows = [["Date", "Day", "Start", "Duration", "Code", "Subject / Component", "Room"]]
-        for _, ex in my_exams.iterrows():
-            d   = ex["date"]
-            dur = int(ex.get("duration_mins") or 0)
-            key = (str(_clean(ex.get("exam_code",""))), cand["Entry_Number"])
-            room = allocation.get(key, "TBC")
-            rows.append([
-                d.strftime("%d/%m/%Y") if d else _clean(ex.get("date_raw","TBC")),
-                d.strftime("%A")        if d else "",
-                _clean(ex.get("start_time","—")),
-                f"{dur//60}h {dur%60:02d}m" if dur else "—",
-                _clean(ex.get("exam_code","")),
-                _clean(ex.get("subject_raw") or ex.get("subject_norm","")),
-                room,
-            ])
-
-        tbl = Table(rows, colWidths=[22*mm, 20*mm, 13*mm, 17*mm, 22*mm, 60*mm, 16*mm],
-                    repeatRows=1)
-        tbl.setStyle(_hdr_style())
-        story.append(tbl)
-
-    doc.build(story)
-    return path
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# DOCUMENT 04 – ROOMING LIST
-# ─────────────────────────────────────────────────────────────────────────────
-
-def gen_rooming_list(df, allocation, exams_df, out_dir, st):
-    path = os.path.join(out_dir, "04_Rooming_List.pdf")
-    doc  = SimpleDocTemplate(path, pagesize=A4,
-                             leftMargin=20*mm, rightMargin=20*mm,
-                             topMargin=20*mm, bottomMargin=20*mm)
-    story = []
-    first = True
-
-    # Build a lookup  entry_number → cand row (dict)
-    cand_lookup = {row["Entry_Number"]: row for _, row in df.iterrows()}
-
-    # Sort exams by date
-    exams = exams_df.copy()
-    exams["_sd"] = exams["date"].apply(_sort_date)
-    exams = exams.sort_values(["_sd", "start_time"]).reset_index(drop=True)
-
-    for _, ex in exams.iterrows():
-        code = str(_clean(ex.get("exam_code","")))
-        d    = ex["date"]
-        dur  = int(ex.get("duration_mins") or 0)
-
-        # Collect all (entry_number, room) for this exam
-        exam_allocs = [(entry, room)
-                       for (ec, entry), room in allocation.items()
-                       if ec == code]
-        if not exam_allocs:
-            continue
-
-        if not first:
-            story.append(PageBreak())
-        first = False
-
-        story += _page_hdr(
-            st,
-            _clean(ex.get("subject_raw") or ex.get("subject_norm", code)),
-            f"Code: {code}   |   "
-            f"Date: {d.strftime('%A %d %B %Y') if d else _clean(ex.get('date_raw','TBC'))}   |   "
-            f"Start: {_clean(ex.get('start_time','—'))}   |   "
-            f"Duration: {f'{dur//60}h {dur%60:02d}m' if dur else '—'}   |   "
-            f"Board: {_clean(ex.get('board_norm','—'))}")
-
-        # Group by room
-        by_room = defaultdict(list)
-        for entry, room in exam_allocs:
-            by_room[room].append(entry)
-
-        room_totals = {}
-        for room_name in sorted(by_room):
-            entries   = sorted(by_room[room_name])
-            candidates = [cand_lookup[e] for e in entries if e in cand_lookup]
-            room_totals[room_name] = len(candidates)
-
-            story.append(Paragraph(
-                f"Room: {room_name}   ({len(candidates)} candidate{'s' if len(candidates)!=1 else ''})",
-                st["section"]))
-
-            rows = [["Entry No.", "Candidate Name", "Level", "Access Arrangements"]]
-            for c in candidates:
-                aa = c.get("AA_Summary","None")
-                rows.append([
-                    _clean(c.get("Display_Entry","")),
-                    f"{_clean(c.get('First_Name',''))} {_clean(c.get('Last_Name',''))}",
-                    _clean(c.get("Level","")),
-                    aa if aa != "None" else "",
-                ])
-
-            sty = _hdr_style()
-            for ri, row in enumerate(rows[1:], 1):
-                if row[3]:
-                    sty.add("TEXTCOLOR", (3,ri),(3,ri), RED)
-                    sty.add("FONTNAME",  (3,ri),(3,ri), "Helvetica-Bold")
-
-            tbl = Table(rows, colWidths=[22*mm, 52*mm, 18*mm, 78*mm], repeatRows=1)
-            tbl.setStyle(sty)
-            story.append(tbl)
-            story.append(Spacer(1, 4))
-
-        # Summary
-        story.append(Paragraph("Room Summary", st["section"]))
-        sum_rows = [["Room", "Candidates"]]
-        total = 0
-        for r in sorted(room_totals):
-            sum_rows.append([r, str(room_totals[r])])
-            total += room_totals[r]
-        sum_rows.append(["TOTAL", str(total)])
-        sum_tbl = Table(sum_rows, colWidths=[30*mm, 30*mm])
-        ss = _hdr_style()
-        ss.add("BACKGROUND", (0, len(sum_rows)-1), (-1,-1), GOLD)
-        ss.add("FONTNAME",   (0, len(sum_rows)-1), (-1,-1), "Helvetica-Bold")
-        ss.add("TEXTCOLOR",  (0, len(sum_rows)-1), (-1,-1), NAVY)
-        sum_tbl.setStyle(ss)
-        story.append(sum_tbl)
-
-    doc.build(story)
-    return path
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# DOCUMENT 05 – SIGNING SHEETS
-# ─────────────────────────────────────────────────────────────────────────────
-
-def gen_signing_sheets(df, allocation, exams_df, out_dir, st):
-    path = os.path.join(out_dir, "05_Signing_Sheets.pdf")
-    doc  = SimpleDocTemplate(path, pagesize=A4,
-                             leftMargin=15*mm, rightMargin=15*mm,
-                             topMargin=15*mm, bottomMargin=15*mm)
-    story = []
-    first = True
-
-    cand_lookup = {row["Entry_Number"]: row for _, row in df.iterrows()}
-
-    exams = exams_df.copy()
-    exams["_sd"] = exams["date"].apply(_sort_date)
-    exams = exams.sort_values(["_sd", "start_time"]).reset_index(drop=True)
-
-    for _, ex in exams.iterrows():
-        code = str(_clean(ex.get("exam_code","")))
-        d    = ex["date"]
-        dur  = int(ex.get("duration_mins") or 0)
-
-        exam_allocs = [(entry, room)
-                       for (ec, entry), room in allocation.items()
-                       if ec == code]
-        if not exam_allocs:
-            continue
-
-        # Group by room
-        by_room = defaultdict(list)
-        for entry, room in exam_allocs:
-            by_room[room].append(entry)
-
-        for room_name in sorted(by_room):
-            entries    = sorted(by_room[room_name])
-            candidates = [cand_lookup[e] for e in entries if e in cand_lookup]
-            if not candidates:
+        for level in ("GCSE", "ALEVEL"):
+            lvl_group = group[group["level"] == level]
+            if lvl_group.empty:
                 continue
+            story.append(Paragraph(
+                "GCSE Examinations" if level == "GCSE" else "A-Level Examinations",
+                ParagraphStyle("lh", fontName="Helvetica-Bold", fontSize=9,
+                               textColor=BLUE, spaceBefore=4, spaceAfter=2)))
+            for brd in sorted(lvl_group["board"].dropna().unique()):
+                brd_group = lvl_group[lvl_group["board"] == brd]
+                story.append(Paragraph(
+                    f"Awarding Organisation: {brd}",
+                    ParagraphStyle("lh2", fontName="Helvetica", fontSize=8,
+                                   textColor=MGREY, spaceAfter=2)))
+                rows = [["Date", "Day", "Start", "Dur.", "Code",
+                          "Subject / Component", "N"]]
+                for _, ex in brd_group.iterrows():
+                    d = safe_date(ex["date"])
+                    rows.append([
+                        fmt_date_short(d),
+                        d.strftime("%a") if d else "—",
+                        clean(ex.get("start_time", "—")),
+                        fmt_dur(ex.get("duration_mins")),
+                        clean(ex.get("exam_code", "")),
+                        clean(ex.get("subject_raw", "") or ex.get("subject_norm", "")),
+                        str(int(ex.get("candidate_count", 0))),
+                    ])
+                tbl = Table(rows,
+                            colWidths=[22*mm, 10*mm, 14*mm, 16*mm, 26*mm, 58*mm, 10*mm],
+                            repeatRows=1)
+                tbl.setStyle(hdr_style(compact=True))
+                story.append(tbl)
+                story.append(Spacer(1, 4))
 
+    doc.build(story)
+    return path
+
+
+def gen_individual_timetables(candidates: pd.DataFrame, sessions: pd.DataFrame,
+                               allocation: dict, out_dir: str, st: dict) -> str:
+    """03_Individual_Timetables.pdf — one page per candidate."""
+    path  = os.path.join(out_dir, "03_Individual_Timetables.pdf")
+    doc   = SimpleDocTemplate(path, pagesize=A4,
+                              leftMargin=18*mm, rightMargin=18*mm,
+                              topMargin=18*mm,  bottomMargin=18*mm)
+    story = []
+    df    = candidates.sort_values(["Last_Name", "First_Name"]).reset_index(drop=True)
+
+    for idx, (_, cand) in enumerate(df.iterrows()):
+        if idx > 0:
+            story.append(PageBreak())
+        story += page_header(
+            st,
+            f"Individual Timetable — {cand['First_Name']} {cand['Last_Name']}",
+            f"Entry: {cand['Display_Entry']}   |   Level: {cand['Level']}   |   "
+            f"Subjects: {cand['Subjects_Display']}")
+
+        if cand["AA_Summary"] != "None":
+            story.append(Paragraph(
+                f"⚠  Access Arrangements: {cand['AA_Summary']}", st["warn"]))
+            story.append(Spacer(1, 4))
+
+        my_sessions = []
+        for _, sess in sessions.iterrows():
+            if not candidate_sits(cand, sess):
+                continue
+            d   = safe_date(sess["date"])
+            dur = int(sess.get("duration_mins") or 0)
+            key = (str(sess.get("exam_code", "")), cand["Entry_Number"])
+            room = allocation.get(key, "TBC")
+            aa   = cand["AA"]
+            pct  = 50 if aa["extra_50"] else (25 if aa["extra_25"] else 0)
+            end_time = ""
+            st_str   = clean(sess.get("start_time", ""))
+            if st_str and dur:
+                try:
+                    t_start  = datetime.strptime(st_str, "%H:%M")
+                    t_end    = t_start + timedelta(minutes=dur + int(dur * pct / 100))
+                    end_time = t_end.strftime("%H:%M") + (f" (+{pct}%)" if pct else "")
+                except ValueError:
+                    pass
+            my_sessions.append({
+                "date_str": fmt_date_short(d),
+                "day":      d.strftime("%A") if d else "—",
+                "start":    st_str,
+                "end":      end_time,
+                "dur":      fmt_dur(dur),
+                "codes":    clean(sess.get("all_codes", "") or sess.get("exam_code", "")),
+                "subject":  clean(sess.get("session_label", "") or sess.get("subject_raw", "")),
+                "room":     room,
+                "_sk":      sort_key(d),
+                "_st":      st_str,
+            })
+
+        if not my_sessions:
+            story.append(Paragraph(
+                "No examinations found. Ensure board PDFs are loaded.", st["body"]))
+            continue
+
+        my_sessions.sort(key=lambda x: (x["_sk"], x["_st"]))
+        col_lbl = "Your End" if any("%" in s["end"] for s in my_sessions if s["end"]) else "End"
+        rows = [["Date", "Day", "Start", col_lbl, "Duration", "Paper(s)", "Subject", "Room"]]
+        for s in my_sessions:
+            overflow = "OVERFLOW" in s["room"]
+            rows.append([
+                s["date_str"], s["day"], s["start"], s["end"] or "—",
+                s["dur"], s["codes"], s["subject"],
+                Paragraph(f'<font color="red"><b>{s["room"]}</b></font>', st["body"])
+                if overflow else s["room"],
+            ])
+
+        tbl = Table(rows, colWidths=[22*mm, 18*mm, 13*mm, 18*mm, 16*mm, 30*mm, 38*mm, 15*mm],
+                    repeatRows=1)
+        tbl.setStyle(hdr_style())
+        story.append(tbl)
+        if any("%" in s["end"] for s in my_sessions if s["end"]):
+            story.append(Spacer(1, 4))
+            story.append(Paragraph(
+                "Your finish times include your extra time allowance. "
+                "Standard finish times may differ on official documents.", st["small"]))
+
+    doc.build(story)
+    return path
+
+
+def gen_rooming_list(candidates: pd.DataFrame, sessions: pd.DataFrame,
+                     allocation: dict, out_dir: str, st: dict) -> str:
+    """04_Rooming_List.pdf — per session, candidates grouped by room."""
+    path  = os.path.join(out_dir, "04_Rooming_List.pdf")
+    doc   = SimpleDocTemplate(path, pagesize=A4,
+                              leftMargin=18*mm, rightMargin=18*mm,
+                              topMargin=18*mm,  bottomMargin=18*mm)
+    story = page_header(st, "Room Allocation List",
+                        f"Generated {datetime.now().strftime('%d %B %Y  %H:%M')}")
+    first = True
+
+    for _, sess in sessions.iterrows():
+        code      = str(sess.get("exam_code", ""))
+        subj      = clean(sess.get("session_label", "") or sess.get("subject_raw", ""))
+        all_codes = clean(sess.get("all_codes", "") or code)
+        d         = safe_date(sess["date"])
+        dur       = int(sess.get("duration_mins") or 0)
+
+        sess_cands = [
+            (cand, allocation.get((code, cand["Entry_Number"]), "TBC"))
+            for _, cand in candidates.iterrows()
+            if candidate_sits(cand, sess)
+        ]
+        if not sess_cands:
+            continue
+
+        if not first:
+            story.append(PageBreak())
+        first = False
+
+        story += page_header(
+            st, subj,
+            f"Papers: {all_codes}   |   Date: {fmt_date(d)}   |   "
+            f"Start: {clean(sess.get('start_time','—'))}   |   "
+            f"Duration: {fmt_dur(dur)}   |   "
+            f"Board: {clean(sess.get('board','—'))}   |   "
+            f"Level: {clean(sess.get('level','—')).replace('ALEVEL','A-Level')}")
+
+        overflows = [(c["Display_Entry"], r) for c, r in sess_cands if "OVERFLOW" in r]
+        if overflows:
+            story.append(Paragraph(
+                f"⚠ {len(overflows)} candidate(s) need manual room arrangement: "
+                f"{', '.join(e for e, _ in overflows[:15])}", st["warn"]))
+            story.append(Spacer(1, 4))
+
+        by_room: dict[str, list] = defaultdict(list)
+        for cand, room in sess_cands:
+            by_room[room].append(cand)
+
+        for room_name in sorted(by_room):
+            cands_in = sorted(by_room[room_name], key=lambda c: c["Display_Entry"])
+            story.append(Paragraph(
+                f"Room: {room_name}  ({len(cands_in)} candidate{'s' if len(cands_in)!=1 else ''})",
+                ParagraphStyle("rh", fontName="Helvetica-Bold", fontSize=10,
+                               textColor=RED if "OVERFLOW" in room_name else NAVY,
+                               spaceBefore=6, spaceAfter=2)))
+            rows = [["Entry No.", "Candidate Name", "Level", "Access Arrangements"]]
+            for cand in cands_in:
+                rows.append([cand["Display_Entry"],
+                              f"{cand['First_Name']} {cand['Last_Name']}",
+                              cand["Level"], cand["AA_Summary"]])
+            tbl = Table(rows, colWidths=[20*mm, 60*mm, 20*mm, 72*mm], repeatRows=1)
+            tbl.setStyle(hdr_style(compact=True))
+            story.append(tbl)
+            story.append(Spacer(1, 3))
+
+        # Room summary
+        summary = [["Room", "Candidates"]]
+        for rn in sorted(by_room):
+            summary.append([rn, str(len(by_room[rn]))])
+        summary.append(["TOTAL", str(len(sess_cands))])
+        summ_tbl = Table(summary, colWidths=[40*mm, 30*mm])
+        summ_tbl.setStyle(TableStyle([
+            ("FONTNAME",      (0, 0), (-1,  0),  "Helvetica-Bold"),
+            ("FONTNAME",      (0, -1),(-1, -1),  "Helvetica-Bold"),
+            ("FONTSIZE",      (0, 0), (-1, -1),  8),
+            ("BACKGROUND",    (0, 0), (-1,  0),  NAVY),
+            ("TEXTCOLOR",     (0, 0), (-1,  0),  WHITE),
+            ("BACKGROUND",    (0, -1),(-1, -1),  LGREY),
+            ("GRID",          (0, 0), (-1, -1),  0.3, MGREY),
+            ("LEFTPADDING",   (0, 0), (-1, -1),  5),
+            ("RIGHTPADDING",  (0, 0), (-1, -1),  5),
+            ("TOPPADDING",    (0, 0), (-1, -1),  3),
+            ("BOTTOMPADDING", (0, 0), (-1, -1),  3),
+        ]))
+        story.append(Spacer(1, 6))
+        story.append(Paragraph("Room Summary", st["small"]))
+        story.append(summ_tbl)
+
+    if first:
+        story.append(Paragraph(
+            "No active exams found. Load board timetable PDFs to populate.", st["body"]))
+    doc.build(story)
+    return path
+
+
+def gen_signing_sheets(candidates: pd.DataFrame, sessions: pd.DataFrame,
+                       allocation: dict, out_dir: str, st: dict) -> str:
+    """05_Signing_Sheets.pdf — one page per room per session."""
+    path  = os.path.join(out_dir, "05_Signing_Sheets.pdf")
+    doc   = SimpleDocTemplate(path, pagesize=A4,
+                              leftMargin=18*mm, rightMargin=18*mm,
+                              topMargin=18*mm,  bottomMargin=18*mm)
+    story = []
+    first = True
+
+    for _, sess in sessions.iterrows():
+        code      = str(sess.get("exam_code", ""))
+        subj      = clean(sess.get("session_label", "") or sess.get("subject_raw", ""))
+        all_codes = clean(sess.get("all_codes", "") or code)
+        d         = safe_date(sess["date"])
+        dur       = int(sess.get("duration_mins") or 0)
+
+        by_room: dict[str, list] = defaultdict(list)
+        for _, cand in candidates.iterrows():
+            if candidate_sits(cand, sess):
+                room = allocation.get((code, cand["Entry_Number"]), "TBC")
+                by_room[room].append(cand)
+        if not by_room:
+            continue
+
+        for room_name in sorted(by_room):
             if not first:
                 story.append(PageBreak())
             first = False
 
-            story += _page_hdr(
-                st,
-                f"Signing Sheet — {_clean(ex.get('subject_raw') or ex.get('subject_norm', code))}",
-                f"Code: {code}   |   Room: {room_name}   |   "
-                f"Date: {d.strftime('%A %d %B %Y') if d else _clean(ex.get('date_raw','TBC'))}   |   "
-                f"Start: {_clean(ex.get('start_time','—'))}   |   "
-                f"Duration: {f'{dur//60}h {dur%60:02d}m' if dur else '—'}")
+            cands_in = sorted(by_room[room_name], key=lambda c: c["Display_Entry"])
+            story += page_header(
+                st, f"Signing Sheet — {subj}",
+                f"Papers: {all_codes}   |   Room: {room_name}   |   "
+                f"Date: {fmt_date(d)}   |   "
+                f"Start: {clean(sess.get('start_time','—'))}   |   "
+                f"Duration: {fmt_dur(dur)}   |   "
+                f"Level: {clean(sess.get('level','—')).replace('ALEVEL','A-Level')}")
 
-            rows = [["Seat", "Entry No.", "Candidate Name", "Access Arrangements",
-                     "Inv. Check ✓", "Signature"]]
-            for seat, c in enumerate(candidates, 1):
-                aa = c.get("AA_Summary","None")
-                rows.append([
-                    str(seat),
-                    _clean(c.get("Display_Entry","")),
-                    f"{_clean(c.get('First_Name',''))} {_clean(c.get('Last_Name',''))}",
-                    aa if aa != "None" else "",
-                    "",
-                    "",
-                ])
+            if "OVERFLOW" in room_name:
+                story.append(Paragraph(
+                    f"⚠ '{room_name}' — this room assignment needs manual arrangement.",
+                    st["warn"]))
+                story.append(Spacer(1, 4))
 
-            row_h = [7*mm] + [11*mm] * (len(rows) - 1)
-            sty = _hdr_style()
-            for ri, row in enumerate(rows[1:], 1):
-                if row[3]:
-                    sty.add("TEXTCOLOR", (3,ri),(3,ri), RED)
-                    sty.add("FONTNAME",  (3,ri),(3,ri), "Helvetica-Bold")
-            sty.add("LINEAFTER", (4,0),(4,-1), 1.5, NAVY)
+            rows = [["Entry No.", "Candidate Name", "Level", "AA",
+                     "Invigilator ✓", "Signature"]]
+            for cand in cands_in:
+                rows.append([cand["Display_Entry"],
+                              f"{cand['First_Name']} {cand['Last_Name']}",
+                              cand["Level"], cand["AA_Summary"], "", ""])
 
-            tbl = Table(rows,
-                        colWidths=[11*mm, 20*mm, 52*mm, 50*mm, 21*mm, 26*mm],
-                        rowHeights=row_h, repeatRows=1)
-            tbl.setStyle(sty)
+            tbl   = Table(rows, colWidths=[20*mm, 55*mm, 16*mm, 45*mm, 22*mm, 22*mm],
+                          repeatRows=1)
+            style = hdr_style()
+            for ri in range(1, len(rows)):
+                style.add("LINEBELOW", (4, ri), (5, ri), 0.5, MGREY)
+            tbl.setStyle(style)
             story.append(tbl)
-            story.append(Spacer(1, 6))
+            story.append(Spacer(1, 8))
             story.append(Paragraph(
-                f"Total: <b>{len(candidates)}</b>   |   "
-                f"Invigilator: ___________________________   |   "
-                f"Start: _______   End: _______",
-                st["small"]))
+                f"Total candidates: <b>{len(cands_in)}</b>   |   "
+                "Invigilator name: ________________________________   |   "
+                "Actual start: _______   Actual end: _______", st["small"]))
 
+    if first:
+        story.append(Paragraph(
+            "No active exams found. Load board timetable PDFs to populate.", st["body"]))
     doc.build(story)
     return path
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# CANDIDATE ENRICHMENT  (reads Excel, merges concessions, builds board map)
-# ─────────────────────────────────────────────────────────────────────────────
+# ═══════════════════════════════════════════════════════════════════════════════
+# GUI
+# ═══════════════════════════════════════════════════════════════════════════════
 
-def build_candidates(candidates_df, concessions_df, board_map):
-    """
-    Returns a DataFrame with columns:
-    Entry_Number, First_Name, Last_Name, Level, Display_Entry,
-    All_Subjects (comma-sep normalised codes),
-    All_Subjects_Display (comma-sep for printing),
-    Board_Subject_Map {subj_code: board},
-    AA_Summary
-    """
-    # All columns that might contain a subject
-    META = {"Entry_Number", "First_Name", "Last_Name", "Level"}
-    sub_cols = [c for c in candidates_df.columns if c not in META]
-
-    con_idx = concessions_df.set_index("Entry_Number").to_dict("index") \
-              if not concessions_df.empty else {}
-
-    rows = []
-    for _, raw in candidates_df.iterrows():
-        entry = raw["Entry_Number"]
-        level_raw  = _clean(raw.get("Level",""))
-        level_norm = _norm_level(level_raw)   # GCSE or ALEVEL
-
-        # Collect subject codes, filtering out AA notes that leaked in
-        subs = []
-        seen = set()
-        for col in sub_cols:
-            s = _norm_sub(_clean(raw.get(col,"")))
-            if s and s not in seen:
-                subs.append(s)
-                seen.add(s)
-
-        # Board map: subj → board (only where we have a mapping)
-        bsm = {}
-        for s in subs:
-            b = board_map.get(level_norm, {}).get(s, "")
-            if b:
-                bsm[s] = b
-
-        # Display entry number (GCSE prefixed with 0)
-        if level_raw.upper() == "GCSE":
-            disp = f"0{entry}" if not str(entry).startswith("0") else str(entry)
-        else:
-            disp = str(entry)
-
-        con = con_idx.get(entry, {})
-        aa  = _aa_summary(con) if con else "None"
-
-        rows.append({
-            "Entry_Number":        entry,
-            "First_Name":          _clean(raw.get("First_Name","")),
-            "Last_Name":           _clean(raw.get("Last_Name","")),
-            "Level":               level_raw,
-            "All_Subjects":        ",".join(subs),
-            "All_Subjects_Display":  ", ".join(subs),
-            "Board_Subject_Map":   bsm,
-            "Display_Entry":       disp,
-            "AA_Summary":          aa,
-        })
-
-    return pd.DataFrame(rows)
+ctk.set_appearance_mode("dark")
+ctk.set_default_color_theme("blue")
 
 
-def build_board_map(boards_df):
-    """
-    Returns dict:  level_norm → { subject_norm: board_norm }
-    e.g. "GCSE" → {"MATHS": "AQA", "ENG": "EDEXCEL", …}
-
-    Handles the fact that the board sheet uses MATH/PSYC
-    while candidates use MATHS/PSYCH — _norm_sub covers that.
-    """
-    bm = defaultdict(dict)
-    if boards_df.empty:
-        return bm
-    for _, row in boards_df.iterrows():
-        level = _norm_level(_clean(row.get("Level","")))
-        subj  = _norm_sub(_clean(row.get("Subject","")))
-        board = _norm_board(_clean(row.get("Exam_Board","")))
-        if level and subj and board:
-            bm[level][subj] = board
-    return bm
-
-
-def filter_active_exams(timetable_df, candidates_df, board_map):
-    """
-    Keep only exam rows from the PDF timetable that:
-      (a) match a subject sat by at least one candidate in this school, AND
-      (b) match the correct board for that subject/level (if known)
-
-    For subjects NOT in the board_map (HIST, ECON, LATIN, PE, PSYCH …),
-    accept any board — we just need that subject_norm to appear.
-    """
-    if timetable_df.empty:
-        return timetable_df.copy()
-
-    # Build set of (subject_norm, required_board_or_empty) the school needs
-    # subject_norm → set of expected boards (empty set = accept any)
-    school_subjects = defaultdict(set)   # subj → {boards}
-    for _, cand in candidates_df.iterrows():
-        bsm   = cand.get("Board_Subject_Map", {})
-        subs  = [s.strip() for s in str(cand.get("All_Subjects","")).split(",") if s.strip()]
-        for s in subs:
-            b = bsm.get(s,"")
-            school_subjects[s].add(b)  # "" means "any board accepted"
-
-    def keep(ex_row):
-        sn = _clean(ex_row.get("subject_norm",""))
-        if sn not in school_subjects:
-            return False
-        bn     = _clean(ex_row.get("board_norm",""))
-        boards = school_subjects[sn]
-        # If any candidate has an empty board requirement → accept any board
-        if "" in boards:
-            return True
-        # Otherwise must match one of the expected boards
-        return bn in boards
-
-    active = timetable_df[timetable_df.apply(keep, axis=1)].copy()
-    if active.empty:
-        return active
-
-    # Count candidates per exam row
-    cand_subs_list = [
-        (set(s.strip() for s in str(c.get("All_Subjects","")).split(",") if s.strip()),
-         c.get("Board_Subject_Map",{}))
-        for _, c in candidates_df.iterrows()
-    ]
-
-    def count_cands(ex_row):
-        sn = _clean(ex_row.get("subject_norm",""))
-        bn = _clean(ex_row.get("board_norm",""))
-        n  = 0
-        for subs, bsm in cand_subs_list:
-            if sn in subs:
-                expected = bsm.get(sn,"")
-                if not expected or not bn or expected == bn:
-                    n += 1
-        return n
-
-    active["candidate_count"] = active.apply(count_cands, axis=1)
-    active = active[active["candidate_count"] > 0].reset_index(drop=True)
-    return active
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# GUI APPLICATION
-# ─────────────────────────────────────────────────────────────────────────────
-
-class ExamApp(ctk.CTk):
+class App(ctk.CTk):
     def __init__(self):
         super().__init__()
-        self.title("Exam Automator v4")
-        self.geometry("1100x860")
+        self.title("Exam Automator — Birkdale School")
+        self.geometry("980x820")
         self.resizable(True, True)
 
-        self.excel_path = ctk.StringVar()
-        self.pdf_paths  = []
+        self._excel_path  = ctk.StringVar()
+        self._pdf_entries: list[dict] = []
 
-        ctk.CTkLabel(self, text="Exam Automation Tool",
-                     font=ctk.CTkFont(size=28, weight="bold")).pack(pady=(20,4))
-        ctk.CTkLabel(
-            self,
-            text="Select your Excel data file and one PDF per exam board, then click Generate.",
-            font=ctk.CTkFont(size=12), wraplength=900).pack(pady=(0,14))
+        # Title
+        ctk.CTkLabel(self, text="Exam Automator",
+                     font=ctk.CTkFont(size=26, weight="bold")).pack(pady=(18, 2))
+        ctk.CTkLabel(self, text="AQA · OCR · Edexcel · WJEC",
+                     font=ctk.CTkFont(size=12), text_color="grey").pack(pady=(0, 14))
 
-        for btn_text, cmd, attr in [
-            ("Step 1 — Select Excel File",      self.pick_excel, None),
-            ("Step 2 — Select PDF Timetable(s)",self.pick_pdfs,  "pdf_label"),
-        ]:
-            f = ctk.CTkFrame(self)
-            f.pack(fill="x", padx=30, pady=4)
-            ctk.CTkButton(f, text=btn_text, command=cmd, width=310).pack(side="left", padx=10, pady=8)
-            lbl = ctk.CTkLabel(f, text="" if attr is None else "No PDFs selected", anchor="w")
-            lbl.pack(side="left", fill="x", expand=True, padx=6)
-            if attr:
-                setattr(self, attr, lbl)
-            else:
-                # bind excel path
-                ctk.CTkLabel(f, textvariable=self.excel_path, wraplength=700, anchor="w"
-                             ).pack(side="left", fill="x", expand=True, padx=6)
-                lbl.pack_forget()
+        # Step 1 — Excel
+        f1 = ctk.CTkFrame(self)
+        f1.pack(fill="x", padx=20, pady=6)
+        ctk.CTkLabel(f1, text="Step 1 — Candidate Excel file",
+                     font=ctk.CTkFont(weight="bold")).pack(anchor="w", padx=12, pady=(8, 2))
+        ctk.CTkButton(f1, text="Browse…", command=self._pick_excel,
+                      width=130).pack(anchor="w", padx=12, pady=4)
+        ctk.CTkLabel(f1, textvariable=self._excel_path, text_color="grey",
+                     font=ctk.CTkFont(size=10), wraplength=900).pack(
+            anchor="w", padx=12, pady=(0, 8))
 
+        # Step 2 — PDFs
+        f2 = ctk.CTkFrame(self)
+        f2.pack(fill="x", padx=20, pady=6)
+        ctk.CTkLabel(f2, text="Step 2 — Board timetable PDFs  (tag each as GCSE or A-Level)",
+                     font=ctk.CTkFont(weight="bold")).pack(anchor="w", padx=12, pady=(8, 2))
+        ctk.CTkLabel(f2,
+                     text="⚠ You MUST set the level for each PDF — "
+                          "it is used to match candidates to their exams.",
+                     text_color="#ffcc44",
+                     font=ctk.CTkFont(size=9), wraplength=900).pack(
+            anchor="w", padx=12, pady=(0, 6))
+
+        btn_row = ctk.CTkFrame(f2, fg_color="transparent")
+        btn_row.pack(anchor="w", padx=12)
+        ctk.CTkButton(btn_row, text="Add PDF(s)…", command=self._add_pdfs,
+                      width=130).pack(side="left", padx=(0, 10))
+        ctk.CTkButton(btn_row, text="Clear all", command=self._clear_pdfs,
+                      width=100, fg_color="grey").pack(side="left")
+
+        self._pdf_scroll = ctk.CTkScrollableFrame(f2, height=110)
+        self._pdf_scroll.pack(fill="x", padx=12, pady=(6, 10))
+
+        # Step 3 — Options
         f3 = ctk.CTkFrame(self)
-        f3.pack(fill="x", padx=30, pady=4)
-        ctk.CTkLabel(f3, text="School name (optional):", width=220).pack(side="left", padx=10, pady=8)
-        self.school_var = ctk.StringVar()
-        ctk.CTkEntry(f3, textvariable=self.school_var, width=420).pack(side="left", padx=6)
+        f3.pack(fill="x", padx=20, pady=6)
+        ctk.CTkLabel(f3, text="Step 3 — Options",
+                     font=ctk.CTkFont(weight="bold")).pack(anchor="w", padx=12, pady=(8, 4))
+        opt_row = ctk.CTkFrame(f3, fg_color="transparent")
+        opt_row.pack(anchor="w", padx=12, pady=(0, 8))
+        self._opt_cards   = ctk.CTkCheckBox(opt_row, text="Candidate Cards")
+        self._opt_general = ctk.CTkCheckBox(opt_row, text="General Timetable")
+        self._opt_indiv   = ctk.CTkCheckBox(opt_row, text="Individual Timetables")
+        self._opt_rooming = ctk.CTkCheckBox(opt_row, text="Rooming List")
+        self._opt_signing = ctk.CTkCheckBox(opt_row, text="Signing Sheets")
+        for w in (self._opt_cards, self._opt_general, self._opt_indiv,
+                  self._opt_rooming, self._opt_signing):
+            w.pack(side="left", padx=10)
+            w.select()
 
-        ctk.CTkButton(self, text="GENERATE ALL DOCUMENTS",
-                      command=self.generate_all, height=58,
-                      font=ctk.CTkFont(size=18, weight="bold")).pack(pady=18)
+        school_row = ctk.CTkFrame(f3, fg_color="transparent")
+        school_row.pack(anchor="w", padx=12, pady=(0, 8))
+        ctk.CTkLabel(school_row, text="School name (optional):").pack(side="left", padx=(0, 8))
+        self._school_var = ctk.StringVar(value="")
+        ctk.CTkEntry(school_row, textvariable=self._school_var,
+                     width=260).pack(side="left")
 
-        self.log_box = ctk.CTkTextbox(self, height=380,
-                                      font=ctk.CTkFont(family="Courier", size=11))
-        self.log_box.pack(fill="both", expand=True, padx=30, pady=(0,20))
+        # Generate button
+        ctk.CTkButton(self, text="GENERATE ALL FILES",
+                      command=self._generate,
+                      height=54, font=ctk.CTkFont(size=18, weight="bold")).pack(pady=16)
 
-    def pick_excel(self):
-        p = filedialog.askopenfilename(filetypes=[("Excel", "*.xlsx *.xlsm")])
-        if p:
-            self.excel_path.set(p)
+        # Log
+        self._log = ctk.CTkTextbox(self, height=280,
+                                   font=ctk.CTkFont(family="Courier", size=10))
+        self._log.pack(fill="both", expand=True, padx=20, pady=(0, 16))
 
-    def pick_pdfs(self):
-        ps = filedialog.askopenfilenames(filetypes=[("PDF", "*.pdf")])
-        if ps:
-            self.pdf_paths = list(ps)
-            self.pdf_label.configure(
-                text=f"{len(ps)} PDF(s): " + ", ".join(os.path.basename(x) for x in ps))
+    # ── helpers ────────────────────────────────────────────────────────────
 
-    def log(self, msg):
-        self.log_box.insert("end", msg + "\n")
-        self.log_box.see("end")
+    def _log_msg(self, msg: str):
+        self._log.insert("end", f"{msg}\n")
+        self._log.see("end")
         self.update()
 
-    def generate_all(self):
-        if not self.excel_path.get():
-            messagebox.showerror("Missing", "Please select the Excel data file first.")
+    def _pick_excel(self):
+        p = filedialog.askopenfilename(filetypes=[("Excel files", "*.xlsx *.xlsm")])
+        if p:
+            self._excel_path.set(p)
+
+    def _add_pdfs(self):
+        paths = filedialog.askopenfilenames(filetypes=[("PDF files", "*.pdf")])
+        for p in paths:
+            if any(e["path"] == p for e in self._pdf_entries):
+                continue
+            lv_var = ctk.StringVar(value="GCSE")
+            self._pdf_entries.append({"path": p, "level_var": lv_var})
+            self._render_pdf_row(p, lv_var)
+
+    def _render_pdf_row(self, path: str, lv_var: ctk.StringVar):
+        row = ctk.CTkFrame(self._pdf_scroll, fg_color="transparent")
+        row.pack(fill="x", pady=2)
+        ctk.CTkLabel(row, text=os.path.basename(path),
+                     font=ctk.CTkFont(size=10)).pack(side="left", padx=(0, 8))
+        ctk.CTkSegmentedButton(row, values=["GCSE", "A-Level"],
+                               variable=lv_var, width=180).pack(side="left")
+        ctk.CTkButton(row, text="✕", width=28, height=24,
+                      command=lambda p=path: self._remove_pdf(p)).pack(
+            side="left", padx=6)
+
+    def _remove_pdf(self, path: str):
+        self._pdf_entries = [e for e in self._pdf_entries if e["path"] != path]
+        for w in self._pdf_scroll.winfo_children():
+            w.destroy()
+        for e in self._pdf_entries:
+            self._render_pdf_row(e["path"], e["level_var"])
+
+    def _clear_pdfs(self):
+        self._pdf_entries.clear()
+        for w in self._pdf_scroll.winfo_children():
+            w.destroy()
+
+    # ── main generate ──────────────────────────────────────────────────────
+
+    def _generate(self):
+        if not self._excel_path.get():
+            messagebox.showerror("Error", "Please select the candidate Excel file.")
             return
-        self.log_box.delete("1.0","end")
-        self.log("=" * 62)
-        self.log("  EXAM AUTOMATOR v4 — starting")
-        self.log("=" * 62)
-
+        self._log.delete("1.0", "end")
+        self._log_msg("─" * 64)
+        self._log_msg("Starting …")
         try:
-            out_dir = os.path.join(
-                os.path.dirname(self.excel_path.get()),
-                f"Exam_Outputs_{datetime.now():%Y%m%d_%H%M}")
-            os.makedirs(out_dir, exist_ok=True)
-            self.log(f"Output folder: {out_dir}\n")
+            self._run()
+        except Exception as e:
+            self._log_msg(f"\n❌ FATAL ERROR: {e}\n{traceback.format_exc()}")
+            messagebox.showerror("Error", str(e))
 
-            st     = _make_styles()
-            school = self.school_var.get().strip()
+    def _run(self):
+        out_dir = os.path.join(
+            os.path.dirname(self._excel_path.get()),
+            "Exam_Outputs_" + datetime.now().strftime("%Y%m%d_%H%M"))
+        os.makedirs(out_dir, exist_ok=True)
+        self._log_msg(f"Output folder: {out_dir}\n")
 
-            # ── Load Excel ────────────────────────────────────────────────
-            self.log("Loading Excel …")
-            xl          = pd.ExcelFile(self.excel_path.get())
-            cands_raw   = pd.read_excel(xl, "Candidate_List")
-            concs_raw   = pd.read_excel(xl, "Concessions")
-            rooms_df    = pd.read_excel(xl, "Rooms")
-            boards_raw  = pd.read_excel(xl, "Exam_Boards") \
-                          if "Exam_Boards" in xl.sheet_names else pd.DataFrame()
-            self.log(f"  Candidates: {len(cands_raw)}, Concessions: {len(concs_raw)}, "
-                     f"Rooms: {len(rooms_df)}, Board rows: {len(boards_raw)}")
+        # Load Excel
+        self._log_msg("Loading Excel …")
+        sheets     = load_excel(self._excel_path.get())
+        candidates = build_candidates(sheets)
+        board_map  = build_board_map(sheets)
+        rooms_df   = load_rooms(sheets)
+        school     = self._school_var.get().strip() or "School"
+        self._log_msg(f"  {len(candidates)} candidates loaded")
+        self._log_msg(f"  Board map: {board_map}")
 
-            # ── Build board map ───────────────────────────────────────────
-            board_map = build_board_map(boards_raw)
-            self.log(f"  Board map levels: {list(board_map.keys())}")
-            for lv, sm in board_map.items():
-                self.log(f"    {lv}: {sm}")
+        # Parse PDFs
+        all_exams: list[dict] = []
+        for entry in self._pdf_entries:
+            p  = entry["path"]
+            lv = norm_level(entry["level_var"].get())
+            self._log_msg(f"Parsing ({lv}): {os.path.basename(p)} …")
+            try:
+                exams = parse_board_pdf(p, lv)
+                self._log_msg(f"  → {len(exams)} component(s) found")
+                all_exams.extend(exams)
+            except Exception as e:
+                self._log_msg(f"  ⚠ Parse error: {e}")
 
-            # ── Enrich candidates ─────────────────────────────────────────
-            self.log("\nProcessing candidates …")
-            df = build_candidates(cands_raw, concs_raw, board_map)
-            self.log(f"  Processed {len(df)} candidates")
-            # Quick sanity check
-            sample = df.iloc[0]
-            self.log(f"  Sample: {sample['First_Name']} {sample['Last_Name']} "
-                     f"subs={sample['All_Subjects']} bsm={sample['Board_Subject_Map']}")
+        if not all_exams:
+            self._log_msg("  (No PDFs loaded — timetable documents will be empty)")
 
-            # ── Parse PDFs ────────────────────────────────────────────────
-            all_exams = []
-            for pdf in self.pdf_paths:
-                self.log(f"\nParsing: {os.path.basename(pdf)} …")
-                parsed = parse_board_pdf(pdf)
-                self.log(f"  → {len(parsed)} exam rows extracted")
-                if parsed:
-                    self.log(f"  First row: {parsed[0]}")
-                all_exams.extend(parsed)
+        # Filter to active exams
+        self._log_msg("\nFiltering active exams …")
+        active = filter_active_exams(all_exams, candidates, board_map)
+        if not active.empty:
+            def count_cands(row):
+                return sum(1 for _, c in candidates.iterrows()
+                           if candidate_sits(c, row))
+            active["candidate_count"] = active.apply(count_cands, axis=1)
+            self._log_msg(f"  {len(active)} active component(s) across "
+                          f"{active['subject_norm'].nunique()} subject(s)")
+        else:
+            self._log_msg("  0 active exams (check PDFs are loaded and tagged correctly)")
 
-            if not self.pdf_paths:
-                self.log("\n⚠  No PDFs selected — timetable/signing/rooming docs will be empty.")
+        # Collapse to sessions
+        self._log_msg("\nCollapsing components into sessions …")
+        sessions = make_sessions(active) if not active.empty else pd.DataFrame()
+        if not sessions.empty:
+            self._log_msg(f"  {len(active)} components → {len(sessions)} session(s)")
+            for _, s in sessions.iterrows():
+                self._log_msg(f"    {s['session_label']:38} {s['all_codes']}")
 
-            tt_df = pd.DataFrame(all_exams) if all_exams else pd.DataFrame(
-                columns=["exam_code","subject_norm","subject_raw","board_norm",
-                         "date","date_raw","start_time","duration_mins","source_pdf"])
+        # Room allocation
+        self._log_msg("\nAllocating rooms …")
+        allocation = allocate_rooms(
+            sessions if not sessions.empty else pd.DataFrame(),
+            candidates, rooms_df)
+        self._log_msg(f"  {len(allocation)} allocation(s)")
+        overflows = [v for v in allocation.values() if "OVERFLOW" in str(v)]
+        if overflows:
+            self._log_msg(f"  ⚠ {len(overflows)} overflow(s) — check special room capacity")
 
-            # ── Filter active exams ───────────────────────────────────────
-            self.log("\nFiltering active exams …")
-            active = filter_active_exams(tt_df, df, board_map)
-            self.log(f"  Active exam rows: {len(active)}")
-            if not active.empty:
-                self.log(f"  Subjects: {sorted(active['subject_norm'].unique())}")
-                self.log(f"  Boards:   {sorted(active['board_norm'].unique())}")
+        # Generate documents
+        self._log_msg("\nGenerating documents …")
+        st    = make_styles()
+        empty = pd.DataFrame()
+        sess  = sessions if not sessions.empty else empty
+        actv  = active   if not active.empty   else empty
 
-            # ── Room allocation ───────────────────────────────────────────
-            self.log("\nAllocating rooms …")
-            allocator  = RoomAllocator(rooms_df)
-            allocation = {}   # (str(exam_code), entry_number) → room
+        tasks = []
+        if self._opt_cards.get():
+            tasks.append(("Candidate Cards",       gen_candidate_cards,
+                          (candidates, out_dir, st)))
+        if self._opt_general.get():
+            tasks.append(("General Timetable",     gen_general_timetable,
+                          (actv, out_dir, st, school)))
+        if self._opt_indiv.get():
+            tasks.append(("Individual Timetables", gen_individual_timetables,
+                          (candidates, sess, allocation, out_dir, st)))
+        if self._opt_rooming.get():
+            tasks.append(("Rooming List",          gen_rooming_list,
+                          (candidates, sess, allocation, out_dir, st)))
+        if self._opt_signing.get():
+            tasks.append(("Signing Sheets",        gen_signing_sheets,
+                          (candidates, sess, allocation, out_dir, st)))
 
-            con_lookup = concs_raw.set_index("Entry_Number").to_dict("index") \
-                         if not concs_raw.empty else {}
+        for label, func, args in tasks:
+            try:
+                out = func(*args)
+                self._log_msg(f"  ✅ {label} → {os.path.basename(out)}")
+            except Exception as e:
+                self._log_msg(f"  ❌ {label} FAILED: {e}")
+                self._log_msg(traceback.format_exc())
 
-            for _, ex in active.iterrows():
-                code = str(_clean(ex.get("exam_code","")))
-                sn   = _clean(ex.get("subject_norm",""))
-                bn   = _clean(ex.get("board_norm",""))
+        self._log_msg("\n" + "─" * 64)
+        self._log_msg("✅ DONE")
+        messagebox.showinfo("Done", f"Files saved to:\n{out_dir}")
 
-                for _, cand in df.iterrows():
-                    cand_subs = set(s.strip() for s in
-                                    str(cand.get("All_Subjects","")).split(",") if s.strip())
-                    if sn not in cand_subs:
-                        continue
-                    # Board filter
-                    expected = cand.get("Board_Subject_Map",{}).get(sn,"")
-                    if expected and bn and expected != bn:
-                        continue
-                    con    = con_lookup.get(cand["Entry_Number"], {})
-                    room   = allocator.assign(code, con)
-                    allocation[(code, cand["Entry_Number"])] = room
 
-            self.log(f"  {len(allocation)} seat allocations made")
-
-            # ── Generate documents ────────────────────────────────────────
-            self.log("\nGenerating documents …")
-
-            p = gen_candidate_cards(df, out_dir, st)
-            self.log(f"  ✅  {os.path.basename(p)}")
-
-            p = gen_general_timetable(active, out_dir, st, school)
-            self.log(f"  ✅  {os.path.basename(p)}")
-
-            p = gen_individual_timetables(df, active, allocation, out_dir, st)
-            self.log(f"  ✅  {os.path.basename(p)}")
-
-            p = gen_rooming_list(df, allocation, active, out_dir, st)
-            self.log(f"  ✅  {os.path.basename(p)}")
-
-            p = gen_signing_sheets(df, allocation, active, out_dir, st)
-            self.log(f"  ✅  {os.path.basename(p)}")
-
-            self.log("\n" + "=" * 62)
-            self.log("  ALL DONE")
-            self.log("=" * 62)
-            messagebox.showinfo("Done", f"All files saved to:\n{out_dir}")
-
-        except Exception as exc:
-            import traceback
-            tb = traceback.format_exc()
-            self.log(f"\n❌  ERROR: {exc}\n{tb}")
-            messagebox.showerror("Error", f"{exc}\n\nSee log for details.")
-
+# ═══════════════════════════════════════════════════════════════════════════════
+# ENTRY POINT
+# ═══════════════════════════════════════════════════════════════════════════════
 
 if __name__ == "__main__":
-    app = ExamApp()
+    app = App()
     app.mainloop()
