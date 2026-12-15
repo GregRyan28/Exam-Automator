@@ -1,0 +1,4 @@
+customtkinter
+pdfplumber
+reportlab
+openpyxl
